@@ -106,16 +106,17 @@ static bool in100_mac_extract_node_id(const bt_addr_le_t *addr,
 }
 
 /**
- * @brief 广播 TLV 字段解析回调（第 2 层过滤 + 载荷字段提取）
+ * @brief 广播 TLV 字段解析回调（载荷过滤与字段提取）
  *
- * 由 bt_data_parse() 逐段调用：提取可选的完整设备名（0x09），并校验
- * 厂商自定义数据段（0xFF）是否满足长度 5 字节且厂商 ID 为 0x0505；
- * 命中后按大端序提取 ADVCNT 并将 VCC 原始码按纯整数换算为毫伏值。
+ * 由 bt_data_parse() 逐段调用：校验厂商自定义数据段（0xFF）是否满足
+ * 长度 6 字节且厂商 ID 为 0x0505；命中后提取 1 字节 ADVCNT、将 1 字节
+ * VCC 按纯整数换算为毫伏值，并按小端序提取 2 字节有符号补码 ADC CH1
+ * 后按有符号纯整数换算为微伏值。
  *
  * @param[in]  data      当前遍历到的广播 AD 字段结构体指针
  * @param[out] user_data 指向 in100_adv_data_t 解析结果结构体的指针
  *
- * @return false 厂商特征与设备名均已提取完成，提前停止遍历
+ * @return false 已命中并提取完成，提前停止遍历
  * @return true  继续遍历后续 AD 字段
  */
 static bool in100_ad_parse_cb(struct bt_data *data, void *user_data)
@@ -124,24 +125,16 @@ static bool in100_ad_parse_cb(struct bt_data *data, void *user_data)
 
     switch (data->type)
     {
-    case BT_DATA_NAME_COMPLETE:                                                /* 提取可选完整设备名（类型 0x09） */
-    {
-        size_t name_len = MIN(data->data_len, sizeof(parsed->name) - 1U);
-
-        memcpy(parsed->name, data->data, name_len);
-        parsed->name[name_len] = '\0';
-        parsed->has_name = true;
-        break;
-    }
-
     case BT_DATA_MANUFACTURER_DATA:                                            /* 校验并解析厂商数据段（类型 0xFF） */
         if (data->data_len == IN100_MFG_DATA_LEN &&
             sys_get_le16(&data->data[IN100_COMPANY_ID_OFFSET]) == IN100_COMPANY_ID)
         {
-            parsed->matched = true;
-            parsed->adv_cnt = sys_get_be16(&data->data[IN100_ADVCNT_OFFSET]);  /* 大端序提取 2 字节广播计数 */
-            parsed->vcc_raw = data->data[IN100_VCC_OFFSET];                    /* 提取 1 字节原始电压码 */
-            parsed->vcc_mv  = ((uint32_t)parsed->vcc_raw * IN100_VCC_MV_X100) / 100U;
+            parsed->matched     = true;
+            parsed->adv_cnt     = data->data[IN100_ADVCNT_OFFSET];             /* 提取 1 字节广播计数 */
+            parsed->vcc_raw     = data->data[IN100_VCC_OFFSET];                /* 提取 1 字节原始电压码 */
+            parsed->vcc_mv      = ((uint32_t)parsed->vcc_raw * IN100_VCC_MV_X100) / 100U;
+            parsed->adc_ch1_raw = (int16_t)sys_get_le16(&data->data[IN100_ADC_CH1_OFFSET]);
+            parsed->adc_ch1_uv  = ((int32_t)parsed->adc_ch1_raw * IN100_ADC_UV_NUM) / IN100_ADC_UV_DEN;
         }
         break;
 
@@ -149,7 +142,7 @@ static bool in100_ad_parse_cb(struct bt_data *data, void *user_data)
         break;
     }
 
-    return !(parsed->matched && parsed->has_name);                             /* 厂商段与设备名都找到后再提前结束 */
+    return !parsed->matched;                                                   /* 命中目标厂商段后即刻停止遍历 */
 }
 
 /**
