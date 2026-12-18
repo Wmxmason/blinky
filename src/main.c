@@ -41,11 +41,11 @@ static const uint8_t in100_mac_prefix[IN100_MAC_PREFIX_LEN] = {                /
 typedef struct
 {
     bool     matched;                                                          /* 是否命中 IN100 厂商特征 */
-    bool     has_name;                                                         /* 是否包含完整设备名字段 */
-    char     name[IN100_NAME_MAX_LEN];                                         /* 节点设备名（以空字符结尾） */
-    uint16_t adv_cnt;                                                          /* 广播计数器（大端序解析） */
+    uint8_t  adv_cnt;                                                          /* 广播计数器（1 字节循环计数） */
     uint8_t  vcc_raw;                                                          /* 原始供电电压码（31.25 mV/LSB） */
     uint32_t vcc_mv;                                                           /* 换算后的供电电压（单位：mV） */
+    int16_t  adc_ch1_raw;                                                      /* ADC CH1 原始采样码（16 位有符号补码） */
+    int32_t  adc_ch1_uv;                                                       /* 换算后的 ADC CH1 电压（单位：uV） */
 } in100_adv_data_t;
 
 /**
@@ -53,16 +53,17 @@ typedef struct
  */
 typedef struct
 {
-    bool         in_use;                                                       /* 表项是否已分配给活跃节点 */
-    bt_addr_le_t addr;                                                         /* 节点 BLE MAC 地址（唯一身份标识） */
-    char         name[IN100_NAME_MAX_LEN];                                     /* 最近一次解析到的节点设备名 */
-    uint16_t     last_adv_cnt;                                                 /* 最近一次有效上报的广播计数 */
-    int8_t       last_rssi;                                                    /* 最近一次有效上报的信号强度（dBm） */
-    uint8_t      last_vcc_raw;                                                 /* 最近一次有效上报的原始电压码 */
-    uint32_t     last_vcc_mv;                                                  /* 最近一次有效上报的供电电压（mV） */
-    int64_t      last_seen_ms;                                                 /* 最近一次有效上报的系统时间戳（ms） */
-    uint32_t     rx_count;                                                     /* 累计有效上报次数（去重后） */
-    uint32_t     dup_count;                                                    /* 累计过滤的三信道重复包次数 */
+    bool     in_use;                                                           /* 表项是否已分配给活跃节点 */
+    uint16_t node_id;                                                          /* 节点唯一编号（由 MAC 低 2 字节提取） */
+    uint8_t  last_adv_cnt;                                                     /* 最近一次有效上报的广播计数 */
+    int8_t   last_rssi;                                                        /* 最近一次有效上报的信号强度（dBm） */
+    uint8_t  last_vcc_raw;                                                     /* 最近一次有效上报的原始电压码 */
+    uint32_t last_vcc_mv;                                                      /* 最近一次有效上报的供电电压（mV） */
+    int16_t  last_adc_ch1_raw;                                                 /* 最近一次有效上报的 ADC CH1 原始补码 */
+    int32_t  last_adc_ch1_uv;                                                  /* 最近一次有效上报的 ADC CH1 电压（uV） */
+    int64_t  last_seen_ms;                                                     /* 最近一次有效上报的系统时间戳（ms） */
+    uint32_t rx_count;                                                         /* 累计有效上报次数（去重后） */
+    uint32_t dup_count;                                                        /* 累计过滤的三信道重复包次数 */
 } in100_node_t;
 
 static in100_node_t in100_nodes[IN100_MAX_NODES];                              /* 多节点状态与去重记录表 */
