@@ -47,7 +47,7 @@
 #define RELAY_TX_FRAME_LEN      13U                                            /* 板内发送温度帧总长度（11B 载荷 + 2B CRC） */
 #define RELAY_RX_ACK_LEN        8U                                             /* 中继应答帧总长度（6B 载荷 + 2B CRC） */
 #define RELAY_RX_BYTE_Q_DEPTH   64U                                            /* 中继串口中断接收字节队列深度 */
-#define RELAY_ACK_TIMEOUT_MS    30LL                                           /* 等待中继应答超时时间（ms） */
+#define RELAY_ACK_TIMEOUT_MS    500LL                                          /* 等待中继应答超时时间（ms，覆盖中继 200~300 ms 响应延迟） */
 #define RELAY_TX_MAX_RETRIES    1U                                             /* 超时后最大重发次数（总计最多发 2 次） */
 #define RELAY_FRAME_GAP_MS      20U                                            /* 帧间保护间隔（ms） */
 #define RELAY_RSSI_LEVEL4_DBM   (-60)                                          /* BLE RSSI 信号等级 4 门槛（dBm） */
@@ -477,7 +477,7 @@ static bool relay_send_frame_with_ack(const uint8_t frame[RELAY_TX_FRAME_LEN],
             uart_poll_out(relay_uart, frame[i]);                               /* 逐字节输出至 UART0（9600 8N1） */
         }
 
-        if (relay_wait_ack(RELAY_ACK_TIMEOUT_MS, relay_id_out))                /* 在 30 ms 超时窗口内等待并校验应答 */
+        if (relay_wait_ack(RELAY_ACK_TIMEOUT_MS, relay_id_out))                /* 在 500 ms 超时窗口内等待并校验应答 */
         {
             return true;
         }
@@ -815,7 +815,7 @@ int main(void)
                                tx_msg.rssi,
                                tx_frame);                                      /* 组装 13 字节板内 0x64 温度帧 */
 
-        if (relay_send_frame_with_ack(tx_frame, &relay_id))                    /* 发送并等待中继应答（30 ms / 重发 1 次） */
+        if (relay_send_frame_with_ack(tx_frame, &relay_id))                    /* 发送并等待中继应答（500 ms / 重发 1 次） */
         {
             relay_last_id = relay_id;
             relay_tx_ok_count++;
