@@ -146,17 +146,17 @@ static bool in100_ad_parse_cb(struct bt_data *data, void *user_data)
 }
 
 /**
- * @brief 按 BLE MAC 查找节点槽位，未命中时分配空闲或最久未活跃槽位
+ * @brief 按节点编号查找节点槽位，未命中时分配空闲或最久未活跃槽位
  *
- * 在固定容量的静态节点表中线性检索目标地址；若未找到，优先返回首个空闲槽位；
+ * 在固定容量的静态节点表中线性检索目标节点编号；若未找到，优先返回首个空闲槽位；
  * 若表已满，则按 LRU 策略淘汰最近一次有效上报时间最早的节点槽位。
  *
- * @param[in]  addr   目标节点 BLE MAC 地址指针
- * @param[out] is_new 命中已有节点时置为 false，新分配或淘汰复用时置为 true
+ * @param[in]  node_id 目标节点 16 位唯一编号
+ * @param[out] is_new  命中已有节点时置为 false，新分配或淘汰复用时置为 true
  *
  * @return 节点表槽位下标（0 ~ IN100_MAX_NODES - 1）
  */
-static size_t in100_node_find_or_alloc(const bt_addr_le_t *addr, bool *is_new)
+static size_t in100_node_find_or_alloc(uint16_t node_id, bool *is_new)
 {
     size_t free_idx = IN100_MAX_NODES;
     size_t oldest_idx = IN100_MAX_NODES;
@@ -166,7 +166,7 @@ static size_t in100_node_find_or_alloc(const bt_addr_le_t *addr, bool *is_new)
     {
         if (in100_nodes[i].in_use)
         {
-            if (bt_addr_le_eq(&in100_nodes[i].addr, addr))                     /* 命中已有节点，直接返回槽位 */
+            if (in100_nodes[i].node_id == node_id)                             /* 命中已有节点，直接返回槽位 */
             {
                 *is_new = false;
                 return i;
@@ -191,20 +191,20 @@ static size_t in100_node_find_or_alloc(const bt_addr_le_t *addr, bool *is_new)
         return free_idx;
     }
 
-    LOG_WRN("Node table full (%u), evicting slot %u (%s)",
+    LOG_WRN("Node table full (%u), evicting slot %u (ID 0x%04X)",
             IN100_MAX_NODES,
             (unsigned int)oldest_idx,
-            bt_addr_le_str(&in100_nodes[oldest_idx].addr));
+            (unsigned int)in100_nodes[oldest_idx].node_id);
     return oldest_idx;                                                         /* 表满时淘汰最久未活跃节点 */
 }
 
 /**
  * @brief 更新多节点状态表并执行三信道重复包去重
  *
- * 以「节点 MAC + 最近一次 ADVCNT」为主要依据，辅以去重时间窗防止节点复位
+ * 以「节点编号 + 最近一次 ADVCNT」为主要依据，辅以去重时间窗防止节点复位
  * 后偶发相同 ADVCNT 被误丢弃。仅在判定为有效新上报时更新节点状态并放行。
  *
- * @param[in]  addr     发送方 BLE MAC 地址指针
+ * @param[in]  node_id  发送方节点 16 位唯一编号
  * @param[in]  rssi     本次接收信号强度（dBm）
  * @param[in]  parsed   已解析完成的 IN100 广播载荷结构体指针
  * @param[out] slot_out 可选输出参数，返回对应的节点表槽位下标（可为 NULL）
@@ -212,7 +212,7 @@ static size_t in100_node_find_or_alloc(const bt_addr_le_t *addr, bool *is_new)
  * @return true  本次为有效新上报，应继续输出与硬件指示
  * @return false 本次为同一次唤醒的三信道重复包，应静默过滤
  */
-static bool in100_node_record(const bt_addr_le_t *addr,
+static bool in100_node_record(uint16_t node_id,
                               int8_t rssi,
                               const in100_adv_data_t *parsed,
                               size_t *slot_out)
@@ -222,13 +222,13 @@ static bool in100_node_record(const bt_addr_le_t *addr,
     size_t idx;
     in100_node_t *node;
 
-    if (addr == NULL || parsed == NULL)
+    if (parsed == NULL)
     {
         return false;
     }
 
     now_ms = k_uptime_get();
-    idx = in100_node_find_or_alloc(addr, &is_new);
+    idx = in100_node_find_or_alloc(node_id, &is_new);
     node = &in100_nodes[idx];
 
     if (slot_out != NULL)
@@ -244,20 +244,20 @@ static bool in100_node_record(const bt_addr_le_t *addr,
         return false;
     }
 
-    if (is_new)                                                                /* 新节点或复用淘汰槽位：重置表项并绑定 MAC */
+    if (is_new)                                                                /* 新节点或复用淘汰槽位：重置表项并绑定编号 */
     {
         memset(node, 0, sizeof(*node));
-        node->in_use = true;
-        bt_addr_le_copy(&node->addr, addr);
+        node->in_use  = true;
+        node->node_id = node_id;
     }
 
-    memcpy(node->name, parsed->name, sizeof(node->name));                      /* 更新节点最新设备名及遥测状态 */
-    node->name[sizeof(node->name) - 1U] = '\0';
-    node->last_adv_cnt = parsed->adv_cnt;
-    node->last_rssi    = rssi;
-    node->last_vcc_raw = parsed->vcc_raw;
-    node->last_vcc_mv  = parsed->vcc_mv;
-    node->last_seen_ms = now_ms;
+    node->last_adv_cnt     = parsed->adv_cnt;                                  /* 更新节点最新遥测状态 */
+    node->last_rssi        = rssi;
+    node->last_vcc_raw     = parsed->vcc_raw;
+    node->last_vcc_mv      = parsed->vcc_mv;
+    node->last_adc_ch1_raw = parsed->adc_ch1_raw;
+    node->last_adc_ch1_uv  = parsed->adc_ch1_uv;
+    node->last_seen_ms     = now_ms;
     node->rx_count++;
 
     return true;
