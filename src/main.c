@@ -1,4 +1,6 @@
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
@@ -6,6 +8,7 @@
 #include <zephyr/net_buf.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
+#include <zephyr/bluetooth/addr.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/gap.h>
 
@@ -18,6 +21,8 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define IN100_VCC_OFFSET        4U                                             /* 电压码 VCC 字节偏移（1B） */
 #define IN100_VCC_MV_X100       3125U                                          /* 电压步进 31.25 mV/LSB 的 100 倍定点数 */
 #define IN100_NAME_MAX_LEN      32U                                            /* 广播设备名缓冲区上限（含结束符） */
+#define IN100_MAX_NODES         16U                                            /* 多节点记录表最大容量 */
+#define IN100_DUP_WINDOW_MS     5000LL                                         /* 同节点相同 ADVCNT 去重时间窗（ms） */
 #define LED0_NODE               DT_ALIAS(led0)                                 /* 板载收包指示灯设备树节点 */
 
 static const struct gpio_dt_spec led0 = GPIO_DT_SPEC_GET(LED0_NODE, gpios);    /* LED0 GPIO 描述符 */
@@ -34,6 +39,25 @@ typedef struct
     uint8_t  vcc_raw;                                                          /* 原始供电电压码（31.25 mV/LSB） */
     uint32_t vcc_mv;                                                           /* 换算后的供电电压（单位：mV） */
 } in100_adv_data_t;
+
+/**
+ * @brief 单个 IN100 节点的状态与去重记录结构体
+ */
+typedef struct
+{
+    bool         in_use;                                                       /* 表项是否已分配给活跃节点 */
+    bt_addr_le_t addr;                                                         /* 节点 BLE MAC 地址（唯一身份标识） */
+    char         name[IN100_NAME_MAX_LEN];                                     /* 最近一次解析到的节点设备名 */
+    uint16_t     last_adv_cnt;                                                 /* 最近一次有效上报的广播计数 */
+    int8_t       last_rssi;                                                    /* 最近一次有效上报的信号强度（dBm） */
+    uint8_t      last_vcc_raw;                                                 /* 最近一次有效上报的原始电压码 */
+    uint32_t     last_vcc_mv;                                                  /* 最近一次有效上报的供电电压（mV） */
+    int64_t      last_seen_ms;                                                 /* 最近一次有效上报的系统时间戳（ms） */
+    uint32_t     rx_count;                                                     /* 累计有效上报次数（去重后） */
+    uint32_t     dup_count;                                                    /* 累计过滤的三信道重复包次数 */
+} in100_node_t;
+
+static in100_node_t in100_nodes[IN100_MAX_NODES];                              /* 多节点状态与去重记录表 */
 
 /**
  * @brief 广播 TLV 字段解析回调（第 2 层过滤 + 载荷字段提取）
@@ -83,11 +107,129 @@ static bool in100_ad_parse_cb(struct bt_data *data, void *user_data)
 }
 
 /**
+ * @brief 按 BLE MAC 查找节点槽位，未命中时分配空闲或最久未活跃槽位
+ *
+ * 在固定容量的静态节点表中线性检索目标地址；若未找到，优先返回首个空闲槽位；
+ * 若表已满，则按 LRU 策略淘汰最近一次有效上报时间最早的节点槽位。
+ *
+ * @param[in]  addr   目标节点 BLE MAC 地址指针
+ * @param[out] is_new 命中已有节点时置为 false，新分配或淘汰复用时置为 true
+ *
+ * @return 节点表槽位下标（0 ~ IN100_MAX_NODES - 1）
+ */
+static size_t in100_node_find_or_alloc(const bt_addr_le_t *addr, bool *is_new)
+{
+    size_t free_idx = IN100_MAX_NODES;
+    size_t oldest_idx = IN100_MAX_NODES;
+    size_t i;
+
+    for (i = 0U; i < IN100_MAX_NODES; i++)
+    {
+        if (in100_nodes[i].in_use)
+        {
+            if (bt_addr_le_eq(&in100_nodes[i].addr, addr))                     /* 命中已有节点，直接返回槽位 */
+            {
+                *is_new = false;
+                return i;
+            }
+
+            if (oldest_idx == IN100_MAX_NODES ||
+                in100_nodes[i].last_seen_ms < in100_nodes[oldest_idx].last_seen_ms)
+            {
+                oldest_idx = i;
+            }
+        }
+        else if (free_idx == IN100_MAX_NODES)
+        {
+            free_idx = i;                                                      /* 记录首个空闲槽位下标 */
+        }
+    }
+
+    *is_new = true;
+
+    if (free_idx < IN100_MAX_NODES)
+    {
+        return free_idx;
+    }
+
+    LOG_WRN("Node table full (%u), evicting slot %u (%s)",
+            IN100_MAX_NODES,
+            (unsigned int)oldest_idx,
+            bt_addr_le_str(&in100_nodes[oldest_idx].addr));
+    return oldest_idx;                                                         /* 表满时淘汰最久未活跃节点 */
+}
+
+/**
+ * @brief 更新多节点状态表并执行三信道重复包去重
+ *
+ * 以「节点 MAC + 最近一次 ADVCNT」为主要依据，辅以去重时间窗防止节点复位
+ * 后偶发相同 ADVCNT 被误丢弃。仅在判定为有效新上报时更新节点状态并放行。
+ *
+ * @param[in]  addr     发送方 BLE MAC 地址指针
+ * @param[in]  rssi     本次接收信号强度（dBm）
+ * @param[in]  parsed   已解析完成的 IN100 广播载荷结构体指针
+ * @param[out] slot_out 可选输出参数，返回对应的节点表槽位下标（可为 NULL）
+ *
+ * @return true  本次为有效新上报，应继续输出与硬件指示
+ * @return false 本次为同一次唤醒的三信道重复包，应静默过滤
+ */
+static bool in100_node_record(const bt_addr_le_t *addr,
+                              int8_t rssi,
+                              const in100_adv_data_t *parsed,
+                              size_t *slot_out)
+{
+    int64_t now_ms;
+    bool is_new = false;
+    size_t idx;
+    in100_node_t *node;
+
+    if (addr == NULL || parsed == NULL)
+    {
+        return false;
+    }
+
+    now_ms = k_uptime_get();
+    idx = in100_node_find_or_alloc(addr, &is_new);
+    node = &in100_nodes[idx];
+
+    if (slot_out != NULL)
+    {
+        *slot_out = idx;
+    }
+
+    if (!is_new &&
+        parsed->adv_cnt == node->last_adv_cnt &&
+        (now_ms - node->last_seen_ms) < IN100_DUP_WINDOW_MS)                   /* 同节点相同 ADVCNT 且在时间窗内：过滤重复 */
+    {
+        node->dup_count++;
+        return false;
+    }
+
+    if (is_new)                                                                /* 新节点或复用淘汰槽位：重置表项并绑定 MAC */
+    {
+        memset(node, 0, sizeof(*node));
+        node->in_use = true;
+        bt_addr_le_copy(&node->addr, addr);
+    }
+
+    memcpy(node->name, parsed->name, sizeof(node->name));                      /* 更新节点最新设备名及遥测状态 */
+    node->name[sizeof(node->name) - 1U] = '\0';
+    node->last_adv_cnt = parsed->adv_cnt;
+    node->last_rssi    = rssi;
+    node->last_vcc_raw = parsed->vcc_raw;
+    node->last_vcc_mv  = parsed->vcc_mv;
+    node->last_seen_ms = now_ms;
+    node->rx_count++;
+
+    return true;
+}
+
+/**
  * @brief 蓝牙广播收包回调函数
  *
  * 空中每收到一包 BLE 广播数据时，由蓝牙协议栈自动调用。
- * 执行双层通用过滤与载荷解析，命中后输出节点信息、解析字段与原始字节，
- * 并翻转板载 LED0 作为物理收包指示。
+ * 执行双层通用过滤、TLV 载荷解析及多节点三信道去重，仅在确认有效新上报后
+ * 输出节点信息、解析字段与原始字节，并翻转板载 LED0 作为物理收包指示。
  *
  * @param[in] addr 发送方 BLE MAC 地址指针
  * @param[in] rssi 接收信号强度指示（单位：dBm，通常为负值）
@@ -101,6 +243,7 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
 {
     struct net_buf_simple_state ad_state;
     in100_adv_data_t parsed = { 0 };
+    size_t node_idx = 0U;
 
     if (type != BT_GAP_ADV_TYPE_ADV_NONCONN_IND)                               /* 第 1 层过滤：仅保留不可连接广播 (0x03) */
     {
@@ -121,7 +264,13 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
         memcpy(parsed.name, "N/A", sizeof("N/A"));
     }
 
-    LOG_INF("IN100 Addr: %s, Name: %s, RSSI: %d dBm, ADVCNT: %u, VCC: %u.%03u V (%u mV, raw=0x%02X)",
+    if (!in100_node_record(addr, rssi, &parsed, &node_idx))                    /* 按 MAC + ADVCNT 过滤三信道重复上报 */
+    {
+        return;
+    }
+
+    LOG_INF("IN100 [%u] Addr: %s, Name: %s, RSSI: %d dBm, ADVCNT: %u, VCC: %u.%03u V (%u mV, raw=0x%02X), RX: %u, DUP: %u",
+            (unsigned int)node_idx,
             bt_addr_le_str(addr),
             parsed.name,
             rssi,
@@ -129,9 +278,11 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
             parsed.vcc_mv / 1000U,
             parsed.vcc_mv % 1000U,
             parsed.vcc_mv,
-            parsed.vcc_raw);
+            parsed.vcc_raw,
+            in100_nodes[node_idx].rx_count,
+            in100_nodes[node_idx].dup_count);
     LOG_HEXDUMP_INF(ad->data, ad->len, "Raw AD");                              /* 打印原始广播载荷字节便于对照验算 */
-    (void)gpio_pin_toggle_dt(&led0);                                           /* 翻转板载 LED0 指示收到目标包 */
+    (void)gpio_pin_toggle_dt(&led0);                                           /* 翻转板载 LED0 指示收到有效新上报 */
 }
 
 int main(void)
