@@ -4,14 +4,11 @@
 #include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
-#include <zephyr/logging/log.h>
 #include <zephyr/net_buf.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/bluetooth/addr.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/gap.h>
-
-LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 #define IN100_COMPANY_ID        0x0505U                                        /* InPlay 厂商识别码 */
 #define IN100_MFG_DATA_LEN      6U                                             /* 厂商段总长：2B ID + 1B ADVCNT + 1B VCC + 2B ADC */
@@ -190,10 +187,6 @@ static size_t in100_node_find_or_alloc(uint16_t node_id, bool *is_new)
         return free_idx;
     }
 
-    LOG_WRN("Node table full (%u), evicting slot %u (ID 0x%04X)",
-            IN100_MAX_NODES,
-            (unsigned int)oldest_idx,
-            (unsigned int)in100_nodes[oldest_idx].node_id);
     return oldest_idx;                                                         /* 表满时淘汰最久未活跃节点 */
 }
 
@@ -208,7 +201,7 @@ static size_t in100_node_find_or_alloc(uint16_t node_id, bool *is_new)
  * @param[in]  parsed   已解析完成的 IN100 广播载荷结构体指针
  * @param[out] slot_out 可选输出参数，返回对应的节点表槽位下标（可为 NULL）
  *
- * @return true  本次为有效新上报，应继续输出与硬件指示
+ * @return true  本次为有效新上报，已更新节点状态
  * @return false 本次为同一次唤醒的三信道重复包，应静默过滤
  */
 static bool in100_node_record(uint16_t node_id,
@@ -267,7 +260,7 @@ static bool in100_node_record(uint16_t node_id,
  *
  * 空中每收到一包 BLE 广播数据时，由蓝牙协议栈自动调用。
  * 依次执行广播类型过滤、MAC 固定前缀校验与编号提取、载荷 TLV 解析及
- * 多节点三信道去重，仅在确认有效新上报后输出节点编号、解析字段与原始字节。
+ * 多节点三信道去重，仅在确认有效新上报后更新多节点状态表。
  *
  * @param[in] addr 发送方 BLE MAC 地址指针
  * @param[in] rssi 接收信号强度指示（单位：dBm，通常为负值）
@@ -279,12 +272,8 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
                          uint8_t type,
                          struct net_buf_simple *ad)
 {
-    struct net_buf_simple_state ad_state;
     in100_adv_data_t parsed = { 0 };
     uint16_t node_id = 0U;
-    size_t node_idx = 0U;
-    uint32_t adc_abs_uv;
-    const char *adc_sign = "";
 
     if (type != BT_GAP_ADV_TYPE_ADV_NONCONN_IND)                               /* 第 1 层过滤：仅保留不可连接广播 (0x03) */
     {
@@ -296,50 +285,14 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
         return;
     }
 
-    net_buf_simple_save(ad, &ad_state);                                        /* 保存缓冲区读取状态，避免解析消耗原数据 */
     bt_data_parse(ad, in100_ad_parse_cb, &parsed);                             /* 第 3 层过滤并解析 ADVCNT、VCC 与 ADC1 */
-    net_buf_simple_restore(ad, &ad_state);                                     /* 恢复缓冲区状态以打印完整原始载荷 */
 
     if (!parsed.matched)
     {
         return;
     }
 
-    if (!in100_node_record(node_id, rssi, &parsed, &node_idx))                 /* 按编号 + ADVCNT 过滤三信道重复上报 */
-    {
-        return;
-    }
-
-    if (parsed.adc_ch1_uv < 0)                                                 /* 提取符号位与绝对值用于安全拆分小数毫伏 */
-    {
-        adc_sign = "-";
-        adc_abs_uv = (uint32_t)(-(int64_t)parsed.adc_ch1_uv);
-    }
-    else
-    {
-        adc_abs_uv = (uint32_t)parsed.adc_ch1_uv;
-    }
-
-    LOG_INF("IN100 [%u] ID: 0x%04X, Addr: %s, RSSI: %d dBm, ADVCNT: %u, "
-            "VCC: %u.%03u V (%u mV, raw=0x%02X), "
-            "ADC1: %s%u.%03u mV (raw=%d/0x%04X), RX: %u, DUP: %u",
-            (unsigned int)node_idx,
-            (unsigned int)node_id,
-            bt_addr_le_str(addr),
-            (int)rssi,
-            (unsigned int)parsed.adv_cnt,
-            (unsigned int)(parsed.vcc_mv / 1000U),
-            (unsigned int)(parsed.vcc_mv % 1000U),
-            (unsigned int)parsed.vcc_mv,
-            (unsigned int)parsed.vcc_raw,
-            adc_sign,
-            (unsigned int)(adc_abs_uv / 1000U),
-            (unsigned int)(adc_abs_uv % 1000U),
-            (int)parsed.adc_ch1_raw,
-            (unsigned int)(uint16_t)parsed.adc_ch1_raw,
-            (unsigned int)in100_nodes[node_idx].rx_count,
-            (unsigned int)in100_nodes[node_idx].dup_count);
-    LOG_HEXDUMP_INF(ad->data, ad->len, "Raw AD");                              /* 打印原始广播载荷字节便于对照验算 */
+    (void)in100_node_record(node_id, rssi, &parsed, NULL);                     /* 按编号 + ADVCNT 去重并更新节点状态 */
 }
 
 int main(void)
@@ -348,21 +301,18 @@ int main(void)
 
     if (!gpio_is_ready_dt(&led0))                                              /* 检查板载 LED0 所属 GPIO 外设就绪 */
     {
-        LOG_ERR("LED0 GPIO device not ready");
         return 0;
     }
 
     err = gpio_pin_configure_dt(&led0, GPIO_OUTPUT_INACTIVE);                  /* 初始化 LED0 为默认熄灭输出状态 */
     if (err != 0)
     {
-        LOG_ERR("LED0 configure failed (err %d)", err);
         return 0;
     }
 
     err = bt_enable(NULL);                                                     /* 同步启动蓝牙协议栈 */
     if (err != 0)
     {
-        LOG_ERR("Bluetooth init failed (err %d)", err);
         return 0;
     }
 
@@ -376,11 +326,8 @@ int main(void)
     err = bt_le_scan_start(&scan_param, scan_recv_cb);                         /* 启动蓝牙广播扫描 */
     if (err != 0)
     {
-        LOG_ERR("Scanning failed to start (err %d)", err);
         return 0;
     }
-
-    LOG_INF("Scanning successfully started");
 
     while (1)
     {
