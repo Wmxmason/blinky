@@ -25,7 +25,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define IN100_MAC_PREFIX_OFFSET 2U                                             /* MAC 固定前缀在 addr->a.val 中的偏移 */
 #define IN100_MAC_PREFIX_LEN    4U                                             /* MAC 固定前缀字节长度（C6:C5:C4:C3） */
 #define IN100_NODE_ID_OFFSET    0U                                             /* 节点编号在 addr->a.val 中的偏移（小端 2B） */
-#define IN100_MAX_NODES         16U                                            /* 多节点记录表最大容量 */
+#define IN100_MAX_NODES         64U                                            /* 多节点记录表最大容量 */
 #define IN100_DUP_WINDOW_MS     5000LL                                         /* 同节点相同 ADVCNT 去重时间窗（ms） */
 #define LED0_NODE               DT_ALIAS(led0)                                 /* 板载收包指示灯设备树节点 */
 
