@@ -3,7 +3,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <zephyr/kernel.h>
+#include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/uart.h>
 #include <zephyr/net_buf.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/bluetooth/addr.h>
@@ -24,9 +26,33 @@
 #define IN100_NODE_ID_OFFSET    0U                                             /* 节点编号在 addr->a.val 中的偏移（小端 2B） */
 #define IN100_MAX_NODES         64U                                            /* 多节点记录表最大容量 */
 #define IN100_DUP_WINDOW_MS     5000LL                                         /* 同节点相同 ADVCNT 去重时间窗（ms） */
+#define IN100_TX_MSGQ_DEPTH     64U                                            /* 待发中继温度帧消息队列深度 */
+#define IN100_TEMP_PLACEHOLDER  250                                            /* 阶段 2 温度占位值（+25.0℃，单位 0.1℃） */
+#define RELAY_UART_NODE         DT_NODELABEL(uart0)                            /* 连接中继的 UART0 设备树节点 */
+#define RELAY_FRAME_HEADER_0    0xFFU                                          /* 板内串口协议帧头第 0 字节 */
+#define RELAY_FRAME_HEADER_1_TX 0xFEU                                          /* 板内串口发送帧头第 1 字节 */
+#define RELAY_FRAME_HEADER_1_RX 0x00U                                          /* 板内串口中继应答帧头第 1 字节 */
+#define RELAY_FRAME_HEADER_2    0x00U                                          /* 板内串口协议帧头第 2 字节（串口参数） */
+#define RELAY_CMD_TEMP_REPORT   0x64U                                          /* 板内传输温度命令字 */
+#define RELAY_FUNC_TEMP_REPORT  0x7FU                                          /* 子站上报温度功能码 */
+#define RELAY_TEMP_SIGN_MASK    0x8000U                                        /* 温度编码符号位掩码（1 表示负温） */
+#define RELAY_TEMP_MAG_MAX      0x7FFFU                                        /* 温度编码绝对值上限（3276.7℃） */
+#define RELAY_CRC16_INIT        0xFFFFU                                        /* CRC-16/MODBUS 初始值 */
+#define RELAY_CRC16_POLY        0xA001U                                        /* CRC-16/MODBUS 反转多项式 */
+#define RELAY_TX_FRAME_LEN      13U                                            /* 板内发送温度帧总长度（11B 载荷 + 2B CRC） */
+#define RELAY_RX_ACK_LEN        8U                                             /* 中继应答帧总长度（6B 载荷 + 2B CRC） */
+#define RELAY_RX_BYTE_Q_DEPTH   64U                                            /* 中继串口中断接收字节队列深度 */
+#define RELAY_ACK_TIMEOUT_MS    30LL                                           /* 等待中继应答超时时间（ms） */
+#define RELAY_TX_MAX_RETRIES    1U                                             /* 超时后最大重发次数（总计最多发 2 次） */
+#define RELAY_FRAME_GAP_MS      20U                                            /* 帧间保护间隔（ms） */
+#define RELAY_RSSI_LEVEL4_DBM   (-60)                                          /* BLE RSSI 信号等级 4 门槛（dBm） */
+#define RELAY_RSSI_LEVEL3_DBM   (-70)                                          /* BLE RSSI 信号等级 3 门槛（dBm） */
+#define RELAY_RSSI_LEVEL2_DBM   (-80)                                          /* BLE RSSI 信号等级 2 门槛（dBm） */
+#define RELAY_RSSI_LEVEL1_DBM   (-90)                                          /* BLE RSSI 信号等级 1 门槛（dBm） */
 #define LED0_NODE               DT_ALIAS(led0)                                 /* 板载 LED0 设备树节点（保持常灭） */
 
 static const struct gpio_dt_spec led0 = GPIO_DT_SPEC_GET(LED0_NODE, gpios);    /* LED0 GPIO 描述符 */
+static const struct device *const relay_uart = DEVICE_DT_GET(RELAY_UART_NODE); /* 连接中继的 UART0 设备指针 */
 static const uint8_t in100_mac_prefix[IN100_MAC_PREFIX_LEN] = {                /* 小端 MAC 前缀（对应逻辑地址 C6:C5:C4:C3） */
     0xC3U, 0xC4U, 0xC5U, 0xC6U
 };
@@ -63,6 +89,326 @@ typedef struct
 } in100_node_t;
 
 static in100_node_t in100_nodes[IN100_MAX_NODES];                              /* 多节点状态与去重记录表 */
+
+/**
+ * @brief 待经 UART0 转发给中继的单条解析消息结构体
+ */
+typedef struct
+{
+    uint16_t node_id;                                                          /* 节点子站号（从 0x0001 起） */
+    int8_t   rssi;                                                             /* 本次 BLE 接收信号强度（dBm） */
+    uint32_t vcc_mv;                                                           /* 节点供电电压（单位：mV，供温度换算预留） */
+    int32_t  adc_ch1_uv;                                                       /* ADC CH1 采样电压（单位：uV，供温度换算） */
+} in100_tx_msg_t;
+
+K_MSGQ_DEFINE(in100_tx_msgq, sizeof(in100_tx_msg_t), IN100_TX_MSGQ_DEPTH, 4U); /* BT RX 到主线程的待发消息队列 */
+K_MSGQ_DEFINE(relay_rx_byte_q, sizeof(uint8_t), RELAY_RX_BYTE_Q_DEPTH, 1U);    /* UART0 中断接收字节队列 */
+
+static uint32_t relay_tx_drop_count;                                           /* 发送队列满导致的丢包计数 */
+static uint32_t relay_tx_ok_count;                                             /* 收到中继合法应答的发送成功计数 */
+static uint32_t relay_tx_fail_count;                                           /* 重发耗尽仍无合法应答的失败计数 */
+static uint16_t relay_last_id;                                                 /* 最近一次合法应答返回的中继编号 */
+
+/**
+ * @brief 计算板内串口协议 CRC-16/MODBUS 校验值
+ *
+ * 采用初值 0xFFFF、反转多项式 0xA001 逐字节迭代计算，返回值在帧尾按
+ * 低字节在前、高字节在后的小端顺序发送。
+ *
+ * @param[in] data 待校验字节缓冲区指针
+ * @param[in] len  待校验字节长度
+ *
+ * @return 16 位 CRC-16/MODBUS 校验值（入参为空时返回 0）
+ */
+static uint16_t relay_crc16_modbus(const uint8_t *data, size_t len)
+{
+    uint16_t crc = RELAY_CRC16_INIT;
+    size_t i;
+    uint8_t bit;
+
+    if (data == NULL)
+    {
+        return 0U;
+    }
+
+    for (i = 0U; i < len; i++)
+    {
+        crc ^= (uint16_t)data[i];
+        for (bit = 0U; bit < 8U; bit++)
+        {
+            if ((crc & 1U) != 0U)
+            {
+                crc = (uint16_t)((crc >> 1U) ^ RELAY_CRC16_POLY);
+            }
+            else
+            {
+                crc >>= 1U;
+            }
+        }
+    }
+
+    return crc;
+}
+
+/**
+ * @brief 将 BLE 接收信号强度（RSSI）映射为 0~4 级信号等级
+ *
+ * @param[in] rssi 有符号 BLE RSSI（单位：dBm）
+ *
+ * @return 信号等级（0 最弱，4 最强）
+ */
+static uint8_t relay_rssi_to_level(int8_t rssi)
+{
+    if (rssi >= RELAY_RSSI_LEVEL4_DBM)
+    {
+        return 4U;
+    }
+    if (rssi >= RELAY_RSSI_LEVEL3_DBM)
+    {
+        return 3U;
+    }
+    if (rssi >= RELAY_RSSI_LEVEL2_DBM)
+    {
+        return 2U;
+    }
+    if (rssi >= RELAY_RSSI_LEVEL1_DBM)
+    {
+        return 1U;
+    }
+
+    return 0U;
+}
+
+/**
+ * @brief 将有符号 0.1℃ 温度值编码为协议 16 位符号-幅值格式
+ *
+ * 协议规定最高位（Bit15）为符号位（0 表示正温，1 表示负温），
+ * 低 15 位（Bit14..0）为温度绝对值乘以 10，并限幅至 0x7FFF。
+ *
+ * @param[in] temp_x10 有符号温度值（单位：0.1℃，如 250 表示 +25.0℃）
+ *
+ * @return 16 位符号-幅值编码值
+ */
+static uint16_t relay_encode_temp_x10(int16_t temp_x10)
+{
+    int32_t mag;
+    uint16_t sign_bit = 0U;
+
+    if (temp_x10 < 0)                                                          /* 负温置 Bit15 符号位并以 int32_t 取绝对值 */
+    {
+        sign_bit = RELAY_TEMP_SIGN_MASK;
+        mag = -(int32_t)temp_x10;
+    }
+    else
+    {
+        mag = (int32_t)temp_x10;
+    }
+
+    if (mag > (int32_t)RELAY_TEMP_MAG_MAX)                                     /* 限幅保护，避免溢出污染符号位 */
+    {
+        mag = (int32_t)RELAY_TEMP_MAG_MAX;
+    }
+
+    return (uint16_t)(sign_bit | (uint16_t)mag);
+}
+
+/**
+ * @brief 将 IN100 节点供电电压与 ADC CH1 电压换算为 0.1℃ 温度值
+ *
+ * 阶段 2 暂返回固定占位温度用于跑通板内串口协议与中继应答流程，
+ * 阶段 3 将替换为 10K/3950K NTC 查表线性插值实现。
+ *
+ * @param[in] vcc_mv     节点供电电压（单位：mV）
+ * @param[in] adc_ch1_uv ADC CH1 采样电压（单位：uV）
+ *
+ * @return 换算后的有符号温度值（单位：0.1℃）
+ */
+static int16_t in100_adc_to_temp_x10(uint32_t vcc_mv, int32_t adc_ch1_uv)
+{
+    ARG_UNUSED(vcc_mv);
+    ARG_UNUSED(adc_ch1_uv);
+
+    return IN100_TEMP_PLACEHOLDER;                                             /* 阶段 2 占位温度 +25.0℃，待阶段 3 替换 */
+}
+
+/**
+ * @brief 组装 13 字节板内传输温度命令帧（命令字 0x64）
+ *
+ * 帧布局：FF FE 00 64 [子站号大端2B] 7F [温度编码大端2B] [RSSI 1B] [等级 1B] [CRC小端2B]。
+ *
+ * @param[in]  sub_id   16 位子站号（大端写入帧内）
+ * @param[in]  temp_x10 有符号温度值（单位：0.1℃）
+ * @param[in]  rssi     BLE 实测有符号 RSSI（单位：dBm）
+ * @param[out] frame    输出 13 字节完整串口发送帧缓冲区
+ */
+static void relay_build_temp_frame(uint16_t sub_id,
+                                   int16_t temp_x10,
+                                   int8_t rssi,
+                                   uint8_t frame[RELAY_TX_FRAME_LEN])
+{
+    uint16_t temp_encoded;
+    uint16_t crc;
+
+    temp_encoded = relay_encode_temp_x10(temp_x10);
+
+    frame[0] = RELAY_FRAME_HEADER_0;                                           /* 固定帧头 0xFF */
+    frame[1] = RELAY_FRAME_HEADER_1_TX;                                        /* 固定帧头 0xFE */
+    frame[2] = RELAY_FRAME_HEADER_2;                                           /* 串口设置参数类型 0x00 */
+    frame[3] = RELAY_CMD_TEMP_REPORT;                                          /* 板内传输温度命令 0x64 */
+    sys_put_be16(sub_id, &frame[4]);                                           /* 子站号（高字节在前） */
+    frame[6] = RELAY_FUNC_TEMP_REPORT;                                         /* 功能码 0x7F（子站上报温度） */
+    sys_put_be16(temp_encoded, &frame[7]);                                     /* 温度编码（高字节在前） */
+    frame[9] = (uint8_t)rssi;                                                  /* BLE 实测有符号 RSSI 原始字节 */
+    frame[10] = relay_rssi_to_level(rssi);                                     /* 按 BLE RSSI 分档的信号等级（0~4） */
+
+    crc = relay_crc16_modbus(frame, RELAY_TX_FRAME_LEN - 2U);                  /* 计算前 11 字节 CRC-16/MODBUS */
+    sys_put_le16(crc, &frame[11]);                                             /* CRC 低字节在前、高字节在后 */
+}
+
+/**
+ * @brief UART0 中断接收回调（搬运中继回复字节至队列）
+ *
+ * 在中断上下文中将 UART0 RX FIFO 内所有可读字节快速转存至 relay_rx_byte_q，
+ * 协议帧同步与 CRC 校验由主线程完成，避免在中断中做耗时处理。
+ *
+ * @param[in] dev       触发中断的 UART 设备实例指针
+ * @param[in] user_data 用户上下文指针（未使用）
+ */
+static void relay_uart_isr_cb(const struct device *dev, void *user_data)
+{
+    uint8_t rx_buf[16];
+    int rx_len;
+    int i;
+
+    ARG_UNUSED(user_data);
+
+    if (!uart_irq_update(dev))
+    {
+        return;
+    }
+
+    while (uart_irq_rx_ready(dev) > 0)                                         /* 排空当前 RX FIFO 中全部可用字节 */
+    {
+        rx_len = uart_fifo_read(dev, rx_buf, (int)sizeof(rx_buf));
+        if (rx_len <= 0)
+        {
+            break;
+        }
+
+        for (i = 0; i < rx_len; i++)
+        {
+            (void)k_msgq_put(&relay_rx_byte_q, &rx_buf[i], K_NO_WAIT);         /* 队列满时静默丢弃，禁止在 ISR 中阻塞 */
+        }
+    }
+}
+
+/**
+ * @brief 在超时窗口内滑动接收并校验中继 8 字节 0x64 应答帧
+ *
+ * 期望应答帧格式：FF 00 00 64 [中继ID大端2B] [CRC-16/MODBUS小端2B]。
+ * 采用 8 字节滑动窗口吸收前导噪声字节，校验帧头与 CRC 全部通过后返回。
+ *
+ * @param[in]  timeout_ms   最长等待超时时间（单位：ms）
+ * @param[out] relay_id_out 可选输出参数，校验通过时写入 16 位中继编号
+ *
+ * @return true  在超时前收到合法 0x64 应答帧
+ * @return false 等待超时仍未收到合法应答帧
+ */
+static bool relay_wait_ack(int64_t timeout_ms, uint16_t *relay_id_out)
+{
+    uint8_t window[RELAY_RX_ACK_LEN];
+    size_t count = 0U;
+    int64_t deadline_ms;
+    int64_t rem_ms;
+    uint8_t byte;
+    uint16_t crc_calc;
+    uint16_t crc_rx;
+
+    deadline_ms = k_uptime_get() + timeout_ms;
+
+    while (true)
+    {
+        rem_ms = deadline_ms - k_uptime_get();
+        if (rem_ms <= 0LL)
+        {
+            return false;
+        }
+
+        if (k_msgq_get(&relay_rx_byte_q, &byte, K_MSEC((int32_t)rem_ms)) != 0)
+        {
+            return false;
+        }
+
+        if (count < RELAY_RX_ACK_LEN)                                          /* 未满 8 字节时直接追加 */
+        {
+            window[count++] = byte;
+        }
+        else                                                                   /* 已满 8 字节时左移 1 字节滑动匹配 */
+        {
+            memmove(&window[0], &window[1], RELAY_RX_ACK_LEN - 1U);
+            window[RELAY_RX_ACK_LEN - 1U] = byte;
+        }
+
+        if (count == RELAY_RX_ACK_LEN &&
+            window[0] == RELAY_FRAME_HEADER_0 &&
+            window[1] == RELAY_FRAME_HEADER_1_RX &&
+            window[2] == RELAY_FRAME_HEADER_2 &&
+            window[3] == RELAY_CMD_TEMP_REPORT)
+        {
+            crc_calc = relay_crc16_modbus(window, RELAY_RX_ACK_LEN - 2U);
+            crc_rx = sys_get_le16(&window[6]);
+            if (crc_calc == crc_rx)                                            /* 帧头与 CRC 均通过：确认收到中继应答 */
+            {
+                if (relay_id_out != NULL)
+                {
+                    *relay_id_out = sys_get_be16(&window[4]);
+                }
+                return true;
+            }
+        }
+    }
+}
+
+/**
+ * @brief 经 UART0 发送 13 字节温度帧并等待中继应答（支持超时重发）
+ *
+ * 每次发送前清空残留接收字节，阻塞发出 13 字节后等待中继回复；
+ * 若在 RELAY_ACK_TIMEOUT_MS 内未收到合法应答，则按配置最多重发 RELAY_TX_MAX_RETRIES 次。
+ *
+ * @param[in]  frame        待发送的 13 字节完整帧缓冲区
+ * @param[out] relay_id_out 可选输出参数，应答成功时写入中继编号
+ *
+ * @return true  中继应答校验通过
+ * @return false 所有重发尝试均超时或未通过校验
+ */
+static bool relay_send_frame_with_ack(const uint8_t frame[RELAY_TX_FRAME_LEN],
+                                      uint16_t *relay_id_out)
+{
+    uint8_t attempt;
+    size_t i;
+
+    for (attempt = 0U; attempt <= RELAY_TX_MAX_RETRIES; attempt++)
+    {
+        k_msgq_purge(&relay_rx_byte_q);                                        /* 发帧前清除残留脏字节，避免错配旧应答 */
+
+        for (i = 0U; i < RELAY_TX_FRAME_LEN; i++)
+        {
+            uart_poll_out(relay_uart, frame[i]);                               /* 逐字节输出至 UART0（9600 8N1） */
+        }
+
+        if (relay_wait_ack(RELAY_ACK_TIMEOUT_MS, relay_id_out))                /* 在 30 ms 超时窗口内等待并校验应答 */
+        {
+            return true;
+        }
+
+        if (attempt < RELAY_TX_MAX_RETRIES)                                    /* 准备重发前保留短保护间隔 */
+        {
+            k_msleep(RELAY_FRAME_GAP_MS);
+        }
+    }
+
+    return false;
+}
 
 /**
  * @brief 校验 IN100 节点 MAC 前缀并提取 2 字节节点编号
@@ -260,7 +606,8 @@ static bool in100_node_record(uint16_t node_id,
  *
  * 空中每收到一包 BLE 广播数据时，由蓝牙协议栈自动调用。
  * 依次执行广播类型过滤、MAC 固定前缀校验与编号提取、载荷 TLV 解析及
- * 多节点三信道去重，仅在确认有效新上报后更新多节点状态表。
+ * 多节点三信道去重，仅在确认有效新上报后更新多节点状态表并将待发消息
+ * 非阻塞入队，由主线程完成串口组帧发送与应答校验。
  *
  * @param[in] addr 发送方 BLE MAC 地址指针
  * @param[in] rssi 接收信号强度指示（单位：dBm，通常为负值）
@@ -273,6 +620,7 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
                          struct net_buf_simple *ad)
 {
     in100_adv_data_t parsed = { 0 };
+    in100_tx_msg_t tx_msg;
     uint16_t node_id = 0U;
 
     if (type != BT_GAP_ADV_TYPE_ADV_NONCONN_IND)                               /* 第 1 层过滤：仅保留不可连接广播 (0x03) */
@@ -285,6 +633,11 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
         return;
     }
 
+    if (node_id == 0U)                                                         /* 防御子站号 0（中继固件丢弃 0 号节点） */
+    {
+        return;
+    }
+
     bt_data_parse(ad, in100_ad_parse_cb, &parsed);                             /* 第 3 层过滤并解析 ADVCNT、VCC 与 ADC1 */
 
     if (!parsed.matched)
@@ -292,12 +645,29 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
         return;
     }
 
-    (void)in100_node_record(node_id, rssi, &parsed, NULL);                     /* 按编号 + ADVCNT 去重并更新节点状态 */
+    if (!in100_node_record(node_id, rssi, &parsed, NULL))                      /* 按编号 + ADVCNT 过滤三信道重复上报 */
+    {
+        return;
+    }
+
+    tx_msg.node_id    = node_id;                                               /* 封装待发消息，非阻塞入队给主线程处理 */
+    tx_msg.rssi       = rssi;
+    tx_msg.vcc_mv     = parsed.vcc_mv;
+    tx_msg.adc_ch1_uv = parsed.adc_ch1_uv;
+
+    if (k_msgq_put(&in100_tx_msgq, &tx_msg, K_NO_WAIT) != 0)                   /* 队列满时静默计数丢弃，绝不阻塞 BT 线程 */
+    {
+        relay_tx_drop_count++;
+    }
 }
 
 int main(void)
 {
     int err;
+    in100_tx_msg_t tx_msg;
+    uint8_t tx_frame[RELAY_TX_FRAME_LEN];
+    int16_t temp_x10;
+    uint16_t relay_id = 0U;
 
     if (!gpio_is_ready_dt(&led0))                                              /* 检查板载 LED0 所属 GPIO 外设就绪 */
     {
@@ -309,6 +679,21 @@ int main(void)
     {
         return 0;
     }
+
+    if (!device_is_ready(relay_uart))                                          /* 检查连接中继的 UART0 外设就绪 */
+    {
+        return 0;
+    }
+
+    err = uart_irq_callback_user_data_set(relay_uart,
+                                          relay_uart_isr_cb,
+                                          NULL);                               /* 注册 UART0 中断接收回调 */
+    if (err != 0)
+    {
+        return 0;
+    }
+
+    uart_irq_rx_enable(relay_uart);                                            /* 使能 UART0 接收中断以捕获中继应答 */
 
     err = bt_enable(NULL);                                                     /* 同步启动蓝牙协议栈 */
     if (err != 0)
@@ -331,6 +716,27 @@ int main(void)
 
     while (1)
     {
-        k_sleep(K_SECONDS(10));                                                /* 主线程休眠，收包由蓝牙后台线程触发回调 */
+        if (k_msgq_get(&in100_tx_msgq, &tx_msg, K_FOREVER) != 0)               /* 阻塞等待新收到的有效节点数据 */
+        {
+            continue;
+        }
+
+        temp_x10 = in100_adc_to_temp_x10(tx_msg.vcc_mv, tx_msg.adc_ch1_uv);    /* 换算温度值（阶段 2 暂用占位值） */
+        relay_build_temp_frame(tx_msg.node_id,
+                               temp_x10,
+                               tx_msg.rssi,
+                               tx_frame);                                      /* 组装 13 字节板内 0x64 温度帧 */
+
+        if (relay_send_frame_with_ack(tx_frame, &relay_id))                    /* 发送并等待中继应答（30 ms / 重发 1 次） */
+        {
+            relay_last_id = relay_id;
+            relay_tx_ok_count++;
+        }
+        else
+        {
+            relay_tx_fail_count++;
+        }
+
+        k_msleep(RELAY_FRAME_GAP_MS);                                          /* 帧间保护间隔，留出中继处理余量 */
     }
 }
