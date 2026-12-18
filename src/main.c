@@ -27,7 +27,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define IN100_NODE_ID_OFFSET    0U                                             /* 节点编号在 addr->a.val 中的偏移（小端 2B） */
 #define IN100_MAX_NODES         64U                                            /* 多节点记录表最大容量 */
 #define IN100_DUP_WINDOW_MS     5000LL                                         /* 同节点相同 ADVCNT 去重时间窗（ms） */
-#define LED0_NODE               DT_ALIAS(led0)                                 /* 板载收包指示灯设备树节点 */
+#define LED0_NODE               DT_ALIAS(led0)                                 /* 板载 LED0 设备树节点（保持常灭） */
 
 static const struct gpio_dt_spec led0 = GPIO_DT_SPEC_GET(LED0_NODE, gpios);    /* LED0 GPIO 描述符 */
 static const uint8_t in100_mac_prefix[IN100_MAC_PREFIX_LEN] = {                /* 小端 MAC 前缀（对应逻辑地址 C6:C5:C4:C3） */
@@ -267,8 +267,7 @@ static bool in100_node_record(uint16_t node_id,
  *
  * 空中每收到一包 BLE 广播数据时，由蓝牙协议栈自动调用。
  * 依次执行广播类型过滤、MAC 固定前缀校验与编号提取、载荷 TLV 解析及
- * 多节点三信道去重，仅在确认有效新上报后输出节点编号、解析字段与原始字节，
- * 并翻转板载 LED0 作为物理收包指示。
+ * 多节点三信道去重，仅在确认有效新上报后输出节点编号、解析字段与原始字节。
  *
  * @param[in] addr 发送方 BLE MAC 地址指针
  * @param[in] rssi 接收信号强度指示（单位：dBm，通常为负值）
@@ -341,7 +340,6 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
             (unsigned int)in100_nodes[node_idx].rx_count,
             (unsigned int)in100_nodes[node_idx].dup_count);
     LOG_HEXDUMP_INF(ad->data, ad->len, "Raw AD");                              /* 打印原始广播载荷字节便于对照验算 */
-    (void)gpio_pin_toggle_dt(&led0);                                           /* 翻转板载 LED0 指示收到有效新上报 */
 }
 
 int main(void)
