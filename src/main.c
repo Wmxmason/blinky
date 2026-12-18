@@ -27,7 +27,12 @@
 #define IN100_MAX_NODES         64U                                            /* 多节点记录表最大容量 */
 #define IN100_DUP_WINDOW_MS     5000LL                                         /* 同节点相同 ADVCNT 去重时间窗（ms） */
 #define IN100_TX_MSGQ_DEPTH     64U                                            /* 待发中继温度帧消息队列深度 */
-#define IN100_TEMP_PLACEHOLDER  250                                            /* 阶段 2 温度占位值（+25.0℃，单位 0.1℃） */
+#define IN100_NTC_R5_01OHM      100000ULL                                      /* 下拉固定电阻 R5 = 10 kOhm（单位：0.1 Ohm） */
+#define IN100_NTC_TEMP_MIN_X10  (-400)                                         /* NTC 阻温表下限温度（-40.0℃，单位 0.1℃） */
+#define IN100_NTC_TEMP_MAX_X10  1400                                           /* NTC 阻温表上限温度（+140.0℃，单位 0.1℃） */
+#define IN100_NTC_TEMP_STEP_X10 50                                             /* NTC 阻温表温度步进（5.0℃，单位 0.1℃） */
+#define IN100_NTC_TABLE_LEN     37U                                            /* NTC 阻温表总点数（-40℃ ~ 140℃） */
+#define IN100_TEMP_OFFSET_X10   0                                              /* 温度偏置微调量（单位 0.1℃，实测校准用） */
 #define RELAY_UART_NODE         DT_NODELABEL(uart0)                            /* 连接中继的 UART0 设备树节点 */
 #define RELAY_FRAME_HEADER_0    0xFFU                                          /* 板内串口协议帧头第 0 字节 */
 #define RELAY_FRAME_HEADER_1_TX 0xFEU                                          /* 板内串口发送帧头第 1 字节 */
@@ -55,6 +60,16 @@ static const struct gpio_dt_spec led0 = GPIO_DT_SPEC_GET(LED0_NODE, gpios);    /
 static const struct device *const relay_uart = DEVICE_DT_GET(RELAY_UART_NODE); /* 连接中继的 UART0 设备指针 */
 static const uint8_t in100_mac_prefix[IN100_MAC_PREFIX_LEN] = {                /* 小端 MAC 前缀（对应逻辑地址 C6:C5:C4:C3） */
     0xC3U, 0xC4U, 0xC5U, 0xC6U
+};
+static const uint32_t in100_ntc_rt_01ohm[IN100_NTC_TABLE_LEN] = {              /* 10K/B3950 NTC 阻温表（-40~140℃，单位 0.1 Ohm） */
+    2772251U, 2115129U, 1572459U, 1166103U, 874288U,                           /* -40, -35, -30, -25, -20 ℃ */
+    669248U,  518154U,  404505U,  317700U,  249350U,                           /* -15, -10,  -5,   0,   5 ℃ */
+    196819U,  156212U,  124654U,  100000U,  80644U,                            /*  10,  15,  20,  25,  30 ℃ */
+    65375U,   53271U,   43632U,   35920U,   29722U,                            /*  35,  40,  45,  50,  55 ℃ */
+    24718U,   20659U,   17353U,   14648U,   12425U,                            /*  60,  65,  70,  75,  80 ℃ */
+    10590U,   9083U,    7816U,    6744U,    5858U,                             /*  85,  90,  95, 100, 105 ℃ */
+    5083U,    4412U,    3835U,    3341U,    2924U,                             /* 110, 115, 120, 125, 130 ℃ */
+    2565U,    2258U                                                            /* 135, 140 ℃ */
 };
 
 /**
@@ -105,6 +120,7 @@ K_MSGQ_DEFINE(in100_tx_msgq, sizeof(in100_tx_msg_t), IN100_TX_MSGQ_DEPTH, 4U); /
 K_MSGQ_DEFINE(relay_rx_byte_q, sizeof(uint8_t), RELAY_RX_BYTE_Q_DEPTH, 1U);    /* UART0 中断接收字节队列 */
 
 static uint32_t relay_tx_drop_count;                                           /* 发送队列满导致的丢包计数 */
+static uint32_t relay_temp_err_count;                                          /* NTC 开路/短路异常导致的丢包计数 */
 static uint32_t relay_tx_ok_count;                                             /* 收到中继合法应答的发送成功计数 */
 static uint32_t relay_tx_fail_count;                                           /* 重发耗尽仍无合法应答的失败计数 */
 static uint16_t relay_last_id;                                                 /* 最近一次合法应答返回的中继编号 */
@@ -215,20 +231,85 @@ static uint16_t relay_encode_temp_x10(int16_t temp_x10)
 /**
  * @brief 将 IN100 节点供电电压与 ADC CH1 电压换算为 0.1℃ 温度值
  *
- * 阶段 2 暂返回固定占位温度用于跑通板内串口协议与中继应答流程，
- * 阶段 3 将替换为 10K/3950K NTC 查表线性插值实现。
+ * 按硬件电路（VCC - NTC - ADC_CH1 - R5(10k) - MGPIO6(GND)）以比值法计算
+ * NTC 阻值（单位 0.1 Ohm），再对 10K/B3950 降序阻温表执行二分查找与段内
+ * 线性插值。若传感器开路/短路（adc_ch1_uv <= 0 或 adc_ch1_uv >= vcc_uv）
+ * 则返回 false 由调用方丢弃；有效电压但超出 -40℃~140℃ 查表范围时限幅输出。
  *
- * @param[in] vcc_mv     节点供电电压（单位：mV）
- * @param[in] adc_ch1_uv ADC CH1 采样电压（单位：uV）
+ * @param[in]  vcc_mv       节点供电电压（单位：mV）
+ * @param[in]  adc_ch1_uv   ADC CH1 采样电压（单位：uV）
+ * @param[out] temp_x10_out 换算成功时输出有符号温度值（单位：0.1℃）
  *
- * @return 换算后的有符号温度值（单位：0.1℃）
+ * @return true  电压有效且完成温度换算
+ * @return false 参数无效或检测到 NTC 开路/短路故障
  */
-static int16_t in100_adc_to_temp_x10(uint32_t vcc_mv, int32_t adc_ch1_uv)
+static bool in100_adc_to_temp_x10(uint32_t vcc_mv,
+                                  int32_t adc_ch1_uv,
+                                  int16_t *temp_x10_out)
 {
-    ARG_UNUSED(vcc_mv);
-    ARG_UNUSED(adc_ch1_uv);
+    int64_t vcc_uv;
+    uint64_t r_ntc_01ohm;
+    uint64_t r_hi;
+    uint64_t r_lo;
+    uint64_t span;
+    uint64_t delta_r;
+    size_t low = 0U;
+    size_t high = IN100_NTC_TABLE_LEN - 1U;
+    size_t mid;
+    int32_t frac_x10;
+    int32_t temp_x10;
 
-    return IN100_TEMP_PLACEHOLDER;                                             /* 阶段 2 占位温度 +25.0℃，待阶段 3 替换 */
+    if (temp_x10_out == NULL)
+    {
+        return false;
+    }
+
+    vcc_uv = (int64_t)vcc_mv * 1000LL;                                         /* 统一换算为微伏与 adc_ch1_uv 同量纲计算 */
+    if (vcc_uv <= 0LL || adc_ch1_uv <= 0 || (int64_t)adc_ch1_uv >= vcc_uv)     /* 拦截 VCC 无效或 NTC 开路/短路异常 */
+    {
+        return false;
+    }
+
+    r_ntc_01ohm = ((IN100_NTC_R5_01OHM * (uint64_t)(vcc_uv - (int64_t)adc_ch1_uv)) +
+                   ((uint64_t)adc_ch1_uv / 2ULL)) / (uint64_t)adc_ch1_uv;      /* R_ntc = R5 * (VCC - Vadc) / Vadc（四舍五入） */
+
+    if (r_ntc_01ohm >= (uint64_t)in100_ntc_rt_01ohm[0])                        /* 低于 -40.0℃ 边界限幅 */
+    {
+        *temp_x10_out = (int16_t)(IN100_NTC_TEMP_MIN_X10 + IN100_TEMP_OFFSET_X10);
+        return true;
+    }
+
+    if (r_ntc_01ohm <= (uint64_t)in100_ntc_rt_01ohm[IN100_NTC_TABLE_LEN - 1U]) /* 高于 +140.0℃ 边界限幅 */
+    {
+        *temp_x10_out = (int16_t)(IN100_NTC_TEMP_MAX_X10 + IN100_TEMP_OFFSET_X10);
+        return true;
+    }
+
+    while ((high - low) > 1U)                                                  /* 在降序阻温表中二分定位所在 5℃ 区间 */
+    {
+        mid = low + ((high - low) / 2U);
+        if (r_ntc_01ohm > (uint64_t)in100_ntc_rt_01ohm[mid])
+        {
+            high = mid;
+        }
+        else
+        {
+            low = mid;
+        }
+    }
+
+    r_hi = (uint64_t)in100_ntc_rt_01ohm[low];
+    r_lo = (uint64_t)in100_ntc_rt_01ohm[low + 1U];
+    span = r_hi - r_lo;
+    delta_r = r_hi - r_ntc_01ohm;
+    frac_x10 = (int32_t)(((delta_r * (uint64_t)IN100_NTC_TEMP_STEP_X10) +
+                          (span / 2ULL)) / span);                              /* 段内线性插值并四舍五入至 0.1℃ */
+    temp_x10 = (int32_t)IN100_NTC_TEMP_MIN_X10 +
+               ((int32_t)low * (int32_t)IN100_NTC_TEMP_STEP_X10) +
+               frac_x10 + (int32_t)IN100_TEMP_OFFSET_X10;
+
+    *temp_x10_out = (int16_t)temp_x10;
+    return true;
 }
 
 /**
@@ -721,7 +802,14 @@ int main(void)
             continue;
         }
 
-        temp_x10 = in100_adc_to_temp_x10(tx_msg.vcc_mv, tx_msg.adc_ch1_uv);    /* 换算温度值（阶段 2 暂用占位值） */
+        if (!in100_adc_to_temp_x10(tx_msg.vcc_mv,
+                                   tx_msg.adc_ch1_uv,
+                                   &temp_x10))                                 /* NTC 温度换算，开路/短路异常丢弃不转发 */
+        {
+            relay_temp_err_count++;
+            continue;
+        }
+
         relay_build_temp_frame(tx_msg.node_id,
                                temp_x10,
                                tx_msg.rssi,
