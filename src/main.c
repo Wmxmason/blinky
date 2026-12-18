@@ -69,6 +69,43 @@ typedef struct
 static in100_node_t in100_nodes[IN100_MAX_NODES];                              /* 多节点状态与去重记录表 */
 
 /**
+ * @brief 校验 IN100 节点 MAC 前缀并提取 2 字节节点编号
+ *
+ * 检查地址指针与输出指针有效性、地址类型是否为静态随机地址（BT_ADDR_LE_RANDOM），
+ * 以及小端存储的 addr->a.val[2..5] 是否匹配固定前缀 C6:C5:C4:C3；
+ * 全部通过后按小端序提取 addr->a.val[0..1] 作为唯一节点编号。
+ *
+ * @param[in]  addr        发送方 BLE MAC 地址指针
+ * @param[out] node_id_out 校验通过时输出 16 位节点编号
+ *
+ * @return true  MAC 符合本系统节点规则，已输出节点编号
+ * @return false 参数无效、地址类型不符或前缀不匹配
+ */
+static bool in100_mac_extract_node_id(const bt_addr_le_t *addr,
+                                      uint16_t *node_id_out)
+{
+    if (addr == NULL || node_id_out == NULL)
+    {
+        return false;
+    }
+
+    if (addr->type != BT_ADDR_LE_RANDOM)                                       /* 仅接受静态随机地址（对应 final.cfg static） */
+    {
+        return false;
+    }
+
+    if (memcmp(&addr->a.val[IN100_MAC_PREFIX_OFFSET],
+               in100_mac_prefix,
+               IN100_MAC_PREFIX_LEN) != 0)                                     /* 比对固定前缀 C6:C5:C4:C3 */
+    {
+        return false;
+    }
+
+    *node_id_out = sys_get_le16(&addr->a.val[IN100_NODE_ID_OFFSET]);           /* 提取小端 2 字节节点编号 */
+    return true;
+}
+
+/**
  * @brief 广播 TLV 字段解析回调（第 2 层过滤 + 载荷字段提取）
  *
  * 由 bt_data_parse() 逐段调用：提取可选的完整设备名（0x09），并校验
