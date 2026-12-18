@@ -7,7 +7,6 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/net_buf.h>
 #include <zephyr/sys/byteorder.h>
-#include <zephyr/sys/util.h>
 #include <zephyr/bluetooth/addr.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/gap.h>
@@ -267,8 +266,9 @@ static bool in100_node_record(uint16_t node_id,
  * @brief 蓝牙广播收包回调函数
  *
  * 空中每收到一包 BLE 广播数据时，由蓝牙协议栈自动调用。
- * 执行双层通用过滤、TLV 载荷解析及多节点三信道去重，仅在确认有效新上报后
- * 输出节点信息、解析字段与原始字节，并翻转板载 LED0 作为物理收包指示。
+ * 依次执行广播类型过滤、MAC 固定前缀校验与编号提取、载荷 TLV 解析及
+ * 多节点三信道去重，仅在确认有效新上报后输出节点编号、解析字段与原始字节，
+ * 并翻转板载 LED0 作为物理收包指示。
  *
  * @param[in] addr 发送方 BLE MAC 地址指针
  * @param[in] rssi 接收信号强度指示（单位：dBm，通常为负值）
@@ -282,15 +282,23 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
 {
     struct net_buf_simple_state ad_state;
     in100_adv_data_t parsed = { 0 };
+    uint16_t node_id = 0U;
     size_t node_idx = 0U;
+    uint32_t adc_abs_uv;
+    const char *adc_sign = "";
 
     if (type != BT_GAP_ADV_TYPE_ADV_NONCONN_IND)                               /* 第 1 层过滤：仅保留不可连接广播 (0x03) */
     {
         return;
     }
 
+    if (!in100_mac_extract_node_id(addr, &node_id))                            /* 第 2 层过滤：校验 MAC 前缀并提取编号 */
+    {
+        return;
+    }
+
     net_buf_simple_save(ad, &ad_state);                                        /* 保存缓冲区读取状态，避免解析消耗原数据 */
-    bt_data_parse(ad, in100_ad_parse_cb, &parsed);                             /* 第 2 层过滤并解析设备名、ADVCNT 与 VCC */
+    bt_data_parse(ad, in100_ad_parse_cb, &parsed);                             /* 第 3 层过滤并解析 ADVCNT、VCC 与 ADC1 */
     net_buf_simple_restore(ad, &ad_state);                                     /* 恢复缓冲区状态以打印完整原始载荷 */
 
     if (!parsed.matched)
@@ -298,28 +306,40 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
         return;
     }
 
-    if (!parsed.has_name)                                                      /* 无设备名时填充占位字符串供延迟日志拷贝 */
-    {
-        memcpy(parsed.name, "N/A", sizeof("N/A"));
-    }
-
-    if (!in100_node_record(addr, rssi, &parsed, &node_idx))                    /* 按 MAC + ADVCNT 过滤三信道重复上报 */
+    if (!in100_node_record(node_id, rssi, &parsed, &node_idx))                 /* 按编号 + ADVCNT 过滤三信道重复上报 */
     {
         return;
     }
 
-    LOG_INF("IN100 [%u] Addr: %s, Name: %s, RSSI: %d dBm, ADVCNT: %u, VCC: %u.%03u V (%u mV, raw=0x%02X), RX: %u, DUP: %u",
+    if (parsed.adc_ch1_uv < 0)                                                 /* 提取符号位与绝对值用于安全拆分小数毫伏 */
+    {
+        adc_sign = "-";
+        adc_abs_uv = (uint32_t)(-(int64_t)parsed.adc_ch1_uv);
+    }
+    else
+    {
+        adc_abs_uv = (uint32_t)parsed.adc_ch1_uv;
+    }
+
+    LOG_INF("IN100 [%u] ID: 0x%04X, Addr: %s, RSSI: %d dBm, ADVCNT: %u, "
+            "VCC: %u.%03u V (%u mV, raw=0x%02X), "
+            "ADC1: %s%u.%03u mV (raw=%d/0x%04X), RX: %u, DUP: %u",
             (unsigned int)node_idx,
+            (unsigned int)node_id,
             bt_addr_le_str(addr),
-            parsed.name,
-            rssi,
-            parsed.adv_cnt,
-            parsed.vcc_mv / 1000U,
-            parsed.vcc_mv % 1000U,
-            parsed.vcc_mv,
-            parsed.vcc_raw,
-            in100_nodes[node_idx].rx_count,
-            in100_nodes[node_idx].dup_count);
+            (int)rssi,
+            (unsigned int)parsed.adv_cnt,
+            (unsigned int)(parsed.vcc_mv / 1000U),
+            (unsigned int)(parsed.vcc_mv % 1000U),
+            (unsigned int)parsed.vcc_mv,
+            (unsigned int)parsed.vcc_raw,
+            adc_sign,
+            (unsigned int)(adc_abs_uv / 1000U),
+            (unsigned int)(adc_abs_uv % 1000U),
+            (int)parsed.adc_ch1_raw,
+            (unsigned int)(uint16_t)parsed.adc_ch1_raw,
+            (unsigned int)in100_nodes[node_idx].rx_count,
+            (unsigned int)in100_nodes[node_idx].dup_count);
     LOG_HEXDUMP_INF(ad->data, ad->len, "Raw AD");                              /* 打印原始广播载荷字节便于对照验算 */
     (void)gpio_pin_toggle_dt(&led0);                                           /* 翻转板载 LED0 指示收到有效新上报 */
 }
