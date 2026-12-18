@@ -15,11 +15,14 @@
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 #define IN100_COMPANY_ID        0x0505U                                        /* InPlay 厂商识别码 */
-#define IN100_MFG_DATA_LEN      5U                                             /* 厂商段总长：2B ID + 2B ADVCNT + 1B VCC */
+#define IN100_MFG_DATA_LEN      6U                                             /* 厂商段总长：2B ID + 1B ADVCNT + 1B VCC + 2B ADC */
 #define IN100_COMPANY_ID_OFFSET 0U                                             /* 厂商 ID 在厂商段中的字节偏移 */
-#define IN100_ADVCNT_OFFSET     2U                                             /* 广播计数 ADVCNT 字节偏移（大端 2B） */
-#define IN100_VCC_OFFSET        4U                                             /* 电压码 VCC 字节偏移（1B） */
+#define IN100_ADVCNT_OFFSET     2U                                             /* 广播计数 ADVCNT 字节偏移（1B） */
+#define IN100_VCC_OFFSET        3U                                             /* 电压码 VCC 字节偏移（1B） */
+#define IN100_ADC_CH1_OFFSET    4U                                             /* ADC CH1 采样值字节偏移（小端 2B 补码） */
 #define IN100_VCC_MV_X100       3125U                                          /* 电压步进 31.25 mV/LSB 的 100 倍定点数 */
+#define IN100_ADC_UV_NUM        3125                                           /* ADC CH1 步进 781.25 uV/LSB 有符号分数分子 */
+#define IN100_ADC_UV_DEN        4                                              /* ADC CH1 步进 781.25 uV/LSB 有符号分数分母 */
 #define IN100_NAME_MAX_LEN      32U                                            /* 广播设备名缓冲区上限（含结束符） */
 #define IN100_MAX_NODES         16U                                            /* 多节点记录表最大容量 */
 #define IN100_DUP_WINDOW_MS     5000LL                                         /* 同节点相同 ADVCNT 去重时间窗（ms） */
