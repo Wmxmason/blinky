@@ -1,6 +1,33 @@
-# editors
-*.swp
-*~
-
-# build
+# Build outputs (Zephyr / NCS / CMake)
 /build*/
+*.elf
+*.hex
+*.bin
+*.map
+*.lst
+*.o
+*.obj
+*.a
+compile_commands.json
+
+# Temporary handoff & scratch docs
+HANDOFF*.md
+*.tmp
+*.bak
+*.log
+
+# VS Code / nRF Connect extension
+.vscode/
+!.vscode/extensions.json
+
+# Editors & OS metadata
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python helper scripts (if any)
+__pycache__/
+*.py[cod]
