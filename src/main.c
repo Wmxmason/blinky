@@ -30,9 +30,10 @@
 #define RELAY_FRAME_HEADER_2    0x00U                                          /* 板内串口协议帧头第 2 字节（串口参数） */
 #define RELAY_CMD_TEMP_REPORT   0x64U                                          /* 板内传输温度命令字 */
 #define RELAY_FUNC_TEMP_REPORT  0x7FU                                          /* 子站上报温度功能码 */
+#define RELAY_HUMIDITY_AD_RESERVED 0x0000U                                     /* 湿度 AD 预留字段默认值（当前填 0） */
 #define RELAY_CRC16_INIT        0xFFFFU                                        /* CRC-16/MODBUS 初始值 */
 #define RELAY_CRC16_POLY        0xA001U                                        /* CRC-16/MODBUS 反转多项式 */
-#define RELAY_TX_FRAME_LEN      13U                                            /* 板内发送温度帧总长度（11B 载荷 + 2B CRC） */
+#define RELAY_TX_FRAME_LEN      15U                                            /* 板内发送温度帧总长度（13B 载荷 + 2B CRC） */
 #define RELAY_RX_ACK_LEN        8U                                             /* 中继应答帧总长度（6B 载荷 + 2B CRC） */
 #define RELAY_RX_BYTE_Q_DEPTH   64U                                            /* 中继串口中断接收字节队列深度 */
 #define RELAY_ACK_TIMEOUT_MS    500LL                                          /* 等待中继应答超时时间（ms，覆盖中继 200~300 ms 响应延迟） */
@@ -84,10 +85,11 @@ typedef struct
 {
     uint16_t node_id;                                                          /* 节点子站号（从 0x0001 起） */
     int16_t  temp_ad_raw;                                                      /* IN100 原始温度 AD 补码（透传给中继） */
+    uint16_t humidity_ad_raw;                                                  /* 湿度 AD 预留值（当前固定填 0x0000） */
     int8_t   rssi;                                                             /* 本次 BLE 接收信号强度（dBm） */
 } in100_tx_msg_t;
 
-K_MSGQ_DEFINE(in100_tx_msgq, sizeof(in100_tx_msg_t), IN100_TX_MSGQ_DEPTH, 2U); /* BT RX 到主线程的待发消息队列 */
+K_MSGQ_DEFINE(in100_tx_msgq, sizeof(in100_tx_msg_t), IN100_TX_MSGQ_DEPTH, 4U); /* BT RX 到主线程的待发消息队列 */
 K_MSGQ_DEFINE(relay_rx_byte_q, sizeof(uint8_t), RELAY_RX_BYTE_Q_DEPTH, 1U);    /* UART0 中断接收字节队列 */
 
 static uint32_t relay_tx_drop_count;                                           /* 发送队列满导致的丢包计数 */
@@ -166,18 +168,21 @@ static uint8_t relay_rssi_to_level(int8_t rssi)
 }
 
 /**
- * @brief 组装 13 字节板内传输温度命令帧（命令字 0x64）
+ * @brief 组装 15 字节板内传输温度命令帧（命令字 0x64）
  *
- * 帧布局：FF FE 00 64 [子站号大端2B] 7F [温度AD大端2B] [RSSI 1B] [等级 1B] [CRC小端2B]。
+ * 帧布局：FF FE 00 64 [子站号大端2B] 7F [温度AD大端2B] [RSSI 1B] [等级 1B]
+ * [湿度AD大端2B] [CRC小端2B]。
  *
- * @param[in]  sub_id  16 位子站号（大端写入帧内）
- * @param[in]  temp_ad 16 位原始温度 AD 码（原样大端透传）
- * @param[in]  rssi    BLE 实测有符号 RSSI（单位：dBm）
- * @param[out] frame   输出 13 字节完整串口发送帧缓冲区
+ * @param[in]  sub_id      16 位子站号（大端写入帧内）
+ * @param[in]  temp_ad     16 位原始温度 AD 码（原样大端透传）
+ * @param[in]  rssi        BLE 实测有符号 RSSI（单位：dBm）
+ * @param[in]  humidity_ad 16 位湿度 AD 预留码（大端写入帧内，当前为 0x0000）
+ * @param[out] frame       输出 15 字节完整串口发送帧缓冲区
  */
 static void relay_build_temp_frame(uint16_t sub_id,
                                    uint16_t temp_ad,
                                    int8_t rssi,
+                                   uint16_t humidity_ad,
                                    uint8_t frame[RELAY_TX_FRAME_LEN])
 {
     uint16_t crc;
@@ -191,9 +196,10 @@ static void relay_build_temp_frame(uint16_t sub_id,
     sys_put_be16(temp_ad, &frame[7]);                                          /* 温度 AD 原值（高字节在前） */
     frame[9] = (uint8_t)rssi;                                                  /* BLE 实测有符号 RSSI 原始字节 */
     frame[10] = relay_rssi_to_level(rssi);                                     /* 按 BLE RSSI 分档的信号等级（0~4） */
+    sys_put_be16(humidity_ad, &frame[11]);                                     /* 湿度 AD 预留位（高字节在前，当前填 0） */
 
-    crc = relay_crc16_modbus(frame, RELAY_TX_FRAME_LEN - 2U);                  /* 计算前 11 字节 CRC-16/MODBUS */
-    sys_put_le16(crc, &frame[11]);                                             /* CRC 低字节在前、高字节在后 */
+    crc = relay_crc16_modbus(frame, RELAY_TX_FRAME_LEN - 2U);                  /* 计算前 13 字节 CRC-16/MODBUS */
+    sys_put_le16(crc, &frame[13]);                                             /* CRC 低字节在前、高字节在后 */
 }
 
 /**
@@ -301,12 +307,12 @@ static bool relay_wait_ack(int64_t timeout_ms, uint16_t *relay_id_out)
 }
 
 /**
- * @brief 经 UART0 发送 13 字节温度帧并等待中继应答（支持超时重发）
+ * @brief 经 UART0 发送 15 字节温度帧并等待中继应答（支持超时重发）
  *
- * 每次发送前清空残留接收字节，阻塞发出 13 字节后等待中继回复；
+ * 每次发送前清空残留接收字节，阻塞发出 15 字节后等待中继回复；
  * 若在 RELAY_ACK_TIMEOUT_MS 内未收到合法应答，则按配置最多重发 RELAY_TX_MAX_RETRIES 次。
  *
- * @param[in]  frame        待发送的 13 字节完整帧缓冲区
+ * @param[in]  frame        待发送的 15 字节完整帧缓冲区
  * @param[out] relay_id_out 可选输出参数，应答成功时写入中继编号
  *
  * @return true  中继应答校验通过
@@ -574,9 +580,10 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
         return;
     }
 
-    tx_msg.node_id     = node_id;                                              /* 封装待发消息，非阻塞入队给主线程处理 */
-    tx_msg.temp_ad_raw = parsed.adc_ch1_raw;
-    tx_msg.rssi        = rssi;
+    tx_msg.node_id         = node_id;                                          /* 封装待发消息，非阻塞入队给主线程处理 */
+    tx_msg.temp_ad_raw     = parsed.adc_ch1_raw;
+    tx_msg.humidity_ad_raw = RELAY_HUMIDITY_AD_RESERVED;
+    tx_msg.rssi            = rssi;
 
     if (k_msgq_put(&in100_tx_msgq, &tx_msg, K_NO_WAIT) != 0)                   /* 队列满时静默计数丢弃，绝不阻塞 BT 线程 */
     {
@@ -646,7 +653,8 @@ int main(void)
         relay_build_temp_frame(tx_msg.node_id,
                                (uint16_t)tx_msg.temp_ad_raw,
                                tx_msg.rssi,
-                               tx_frame);                                      /* 组装 13 字节板内 0x64 温度帧 */
+                               tx_msg.humidity_ad_raw,
+                               tx_frame);                                      /* 组装 15 字节板内 0x64 温度帧 */
 
         if (relay_send_frame_with_ack(tx_frame, &relay_id))                    /* 发送并等待中继应答（500 ms / 重发 1 次） */
         {
