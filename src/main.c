@@ -17,6 +17,7 @@
 #define IN100_COMPANY_ID_OFFSET 0U                                             /* 厂商 ID 在厂商段中的字节偏移 */
 #define IN100_ADVCNT_OFFSET     2U                                             /* 广播计数 ADVCNT 字节偏移（1B） */
 #define IN100_ADC_CH1_OFFSET    3U                                             /* ADC CH1 采样值字节偏移（小端 2B 补码） */
+#define IN100_ADC_12BIT_SHIFT   1U                                             /* IN100 11 位 ADC 左移 1 位转中继 12 位精度 */
 #define IN100_MAC_PREFIX_OFFSET 2U                                             /* MAC 固定前缀在 addr->a.val 中的偏移 */
 #define IN100_MAC_PREFIX_LEN    4U                                             /* MAC 固定前缀字节长度（C6:C5:C4:C3） */
 #define IN100_NODE_ID_OFFSET    0U                                             /* 节点编号在 addr->a.val 中的偏移（小端 2B） */
@@ -30,6 +31,7 @@
 #define RELAY_FRAME_HEADER_2    0x00U                                          /* 板内串口协议帧头第 2 字节（串口参数） */
 #define RELAY_CMD_TEMP_REPORT   0x64U                                          /* 板内传输温度命令字 */
 #define RELAY_FUNC_TEMP_REPORT  0x7FU                                          /* 子站上报温度功能码 */
+#define RELAY_ADC_12BIT_MAX     0x0FFFU                                        /* 中继 12 位温度 AD 最大值（4095） */
 #define RELAY_HUMIDITY_AD_RESERVED 0x0000U                                     /* 湿度 AD 预留字段默认值（当前填 0） */
 #define RELAY_CRC16_INIT        0xFFFFU                                        /* CRC-16/MODBUS 初始值 */
 #define RELAY_CRC16_POLY        0xA001U                                        /* CRC-16/MODBUS 反转多项式 */
@@ -84,7 +86,7 @@ static in100_node_t in100_nodes[IN100_MAX_NODES];                              /
 typedef struct
 {
     uint16_t node_id;                                                          /* 节点子站号（从 0x0001 起） */
-    int16_t  temp_ad_raw;                                                      /* IN100 原始温度 AD 补码（透传给中继） */
+    int16_t  temp_ad_raw;                                                      /* IN100 原始 11 位温度 AD 补码 */
     uint16_t humidity_ad_raw;                                                  /* 湿度 AD 预留值（当前固定填 0x0000） */
     int8_t   rssi;                                                             /* 本次 BLE 接收信号强度（dBm） */
 } in100_tx_msg_t;
@@ -168,13 +170,42 @@ static uint8_t relay_rssi_to_level(int8_t rssi)
 }
 
 /**
+ * @brief 将 IN100 11 位有符号原始 ADC 码左移 1 位转换为中继 12 位无符号 AD 码
+ *
+ * 中继查表按 12 位精度（0~4095）定义，而 IN100 ADC 硬件为 11 位精度；
+ * 负零漂钳位为 0，左移 1 位后超出 12 位上限的值钳位至 0x0FFF，避免
+ * 有符号左移未定义行为及 12 位溢出。
+ *
+ * @param[in] adc_raw IN100 原始 16 位有符号 ADC CH1 采样码（11 位精度）
+ *
+ * @return 转换后的 12 位无符号温度 AD 码（0 ~ 4095）
+ */
+static uint16_t relay_adc_11bit_to_12bit(int16_t adc_raw)
+{
+    uint32_t scaled;
+
+    if (adc_raw <= 0)                                                          /* 负零漂钳位至 0，规避有符号左移未定义行为 */
+    {
+        return 0U;
+    }
+
+    scaled = (uint32_t)adc_raw << IN100_ADC_12BIT_SHIFT;                       /* 11 位精度左移 1 位对齐中继 12 位精度 */
+    if (scaled > RELAY_ADC_12BIT_MAX)                                          /* 超出 12 位满量程时钳位至 4095 */
+    {
+        return RELAY_ADC_12BIT_MAX;
+    }
+
+    return (uint16_t)scaled;
+}
+
+/**
  * @brief 组装 15 字节板内传输温度命令帧（命令字 0x64）
  *
  * 帧布局：FF FE 00 64 [子站号大端2B] 7F [温度AD大端2B] [RSSI 1B] [等级 1B]
  * [湿度AD大端2B] [CRC小端2B]。
  *
  * @param[in]  sub_id      16 位子站号（大端写入帧内）
- * @param[in]  temp_ad     16 位原始温度 AD 码（原样大端透传）
+ * @param[in]  temp_ad     12 位温度 AD 码（由 IN100 11 位码左移 1 位转换）
  * @param[in]  rssi        BLE 实测有符号 RSSI（单位：dBm）
  * @param[in]  humidity_ad 16 位湿度 AD 预留码（大端写入帧内，当前为 0x0000）
  * @param[out] frame       输出 15 字节完整串口发送帧缓冲区
@@ -193,7 +224,7 @@ static void relay_build_temp_frame(uint16_t sub_id,
     frame[3] = RELAY_CMD_TEMP_REPORT;                                          /* 板内传输温度命令 0x64 */
     sys_put_be16(sub_id, &frame[4]);                                           /* 子站号（高字节在前） */
     frame[6] = RELAY_FUNC_TEMP_REPORT;                                         /* 功能码 0x7F（子站上报温度） */
-    sys_put_be16(temp_ad, &frame[7]);                                          /* 温度 AD 原值（高字节在前） */
+    sys_put_be16(temp_ad, &frame[7]);                                          /* 12 位温度 AD 码（高字节在前） */
     frame[9] = (uint8_t)rssi;                                                  /* BLE 实测有符号 RSSI 原始字节 */
     frame[10] = relay_rssi_to_level(rssi);                                     /* 按 BLE RSSI 分档的信号等级（0~4） */
     sys_put_be16(humidity_ad, &frame[11]);                                     /* 湿度 AD 预留位（高字节在前，当前填 0） */
@@ -596,6 +627,7 @@ int main(void)
     int err;
     in100_tx_msg_t tx_msg;
     uint8_t tx_frame[RELAY_TX_FRAME_LEN];
+    uint16_t temp_ad_12bit;
     uint16_t relay_id = 0U;
 
     if (!gpio_is_ready_dt(&led0))                                              /* 检查板载 LED0 所属 GPIO 外设就绪 */
@@ -650,8 +682,9 @@ int main(void)
             continue;
         }
 
+        temp_ad_12bit = relay_adc_11bit_to_12bit(tx_msg.temp_ad_raw);          /* 11 位原始 ADC 左移 1 位转 12 位 AD 码 */
         relay_build_temp_frame(tx_msg.node_id,
-                               (uint16_t)tx_msg.temp_ad_raw,
+                               temp_ad_12bit,
                                tx_msg.rssi,
                                tx_msg.humidity_ad_raw,
                                tx_frame);                                      /* 组装 15 字节板内 0x64 温度帧 */
