@@ -13,11 +13,17 @@
 #include <zephyr/bluetooth/gap.h>
 
 #define IN100_COMPANY_ID        0x0505U                                        /* InPlay 厂商识别码 */
-#define IN100_MFG_DATA_LEN      5U                                             /* 厂商段总长：2B ID + 1B ADVCNT + 2B ADC */
+#define IN100_MFG_DATA_LEN      7U                                             /* 厂商段总长：2B ID + 1B ADVCNT + 2B ADC + 2B VCC */
 #define IN100_COMPANY_ID_OFFSET 0U                                             /* 厂商 ID 在厂商段中的字节偏移 */
 #define IN100_ADVCNT_OFFSET     2U                                             /* 广播计数 ADVCNT 字节偏移（1B） */
 #define IN100_ADC_CH1_OFFSET    3U                                             /* ADC CH1 采样值字节偏移（小端 2B 补码） */
-#define IN100_ADC_12BIT_SHIFT   1U                                             /* IN100 11 位 ADC 左移 1 位转中继 12 位精度 */
+#define IN100_VCC_OFFSET        5U                                             /* VCC 供电电压字节偏移（小端 2B，单位 1 mV/LSB） */
+#define IN100_ADC_LSB_NUM       25U                                            /* ADC CH1 分辨率分子：0.78125 mV/LSB = 25/32 mV */
+#define IN100_ADC_LSB_DEN       32U                                            /* ADC CH1 分辨率分母 */
+#define IN100_VCC_MIN_VALID_MV  1000U                                          /* IN100 有效供电电压下限（mV，芯片工作下限 1.1 V 留余量） */
+#define IN100_VCC_MAX_VALID_MV  4000U                                          /* IN100 有效供电电压上限（mV，覆盖绝对最大耐压 3.9 V 且拦截负补码） */
+#define IN100_NTC_R25_OHM       10000U                                         /* 当前外接 NTC 25 °C 标称阻值（Ω，换 100 kΩ NTC 时改 100000U） */
+#define IN100_DIVIDER_R5_OHM    10000U                                         /* 当前下臂分压电阻 R5 阻值（Ω，改 R5 时同步修改） */
 #define IN100_MAC_PREFIX_OFFSET 2U                                             /* MAC 固定前缀在 addr->a.val 中的偏移 */
 #define IN100_MAC_PREFIX_LEN    4U                                             /* MAC 固定前缀字节长度（C6:C5:C4:C3） */
 #define IN100_NODE_ID_OFFSET    0U                                             /* 节点编号在 addr->a.val 中的偏移（小端 2B） */
@@ -32,6 +38,7 @@
 #define RELAY_CMD_TEMP_REPORT   0x64U                                          /* 板内传输温度命令字 */
 #define RELAY_FUNC_TEMP_REPORT  0x7FU                                          /* 子站上报温度功能码 */
 #define RELAY_ADC_12BIT_MAX     0x0FFFU                                        /* 中继 12 位温度 AD 最大值（4095） */
+#define RELAY_ADC_12BIT_FULL_SCALE 4096U                                       /* 中继 12 位查表满量程基数（2^12） */
 #define RELAY_HUMIDITY_AD_RESERVED 0x0000U                                     /* 湿度 AD 预留字段默认值（当前填 0） */
 #define RELAY_CRC16_INIT        0xFFFFU                                        /* CRC-16/MODBUS 初始值 */
 #define RELAY_CRC16_POLY        0xA001U                                        /* CRC-16/MODBUS 反转多项式 */
@@ -61,6 +68,7 @@ typedef struct
     bool     matched;                                                          /* 是否命中 IN100 厂商特征 */
     uint8_t  adv_cnt;                                                          /* 广播计数器（1 字节循环计数） */
     int16_t  adc_ch1_raw;                                                      /* ADC CH1 原始采样码（16 位有符号补码） */
+    uint16_t vcc_mv;                                                           /* 片内实测供电电压（mV，1 mV/LSB） */
 } in100_adv_data_t;
 
 /**
@@ -73,6 +81,7 @@ typedef struct
     uint8_t  last_adv_cnt;                                                     /* 最近一次有效上报的广播计数 */
     int8_t   last_rssi;                                                        /* 最近一次有效上报的信号强度（dBm） */
     int16_t  last_adc_ch1_raw;                                                 /* 最近一次有效上报的 ADC CH1 原始补码 */
+    uint16_t last_vcc_mv;                                                      /* 最近一次有效上报的供电电压（mV） */
     int64_t  last_seen_ms;                                                     /* 最近一次有效上报的系统时间戳（ms） */
     uint32_t rx_count;                                                         /* 累计有效上报次数（去重后） */
     uint32_t dup_count;                                                        /* 累计过滤的三信道重复包次数 */
@@ -86,10 +95,17 @@ static in100_node_t in100_nodes[IN100_MAX_NODES];                              /
 typedef struct
 {
     uint16_t node_id;                                                          /* 节点子站号（从 0x0001 起） */
-    int16_t  temp_ad_raw;                                                      /* IN100 原始 11 位温度 AD 补码 */
+    int16_t  temp_ad_raw;                                                      /* IN100 原始 ADC CH1 补码 */
+    uint16_t vcc_mv;                                                           /* 片内实测供电电压（mV，1 mV/LSB） */
     uint16_t humidity_ad_raw;                                                  /* 湿度 AD 预留值（当前固定填 0x0000） */
     int8_t   rssi;                                                             /* 本次 BLE 接收信号强度（dBm） */
+    uint8_t  reserved[3];                                                      /* 显式填充对齐至 12 字节 */
 } in100_tx_msg_t;
+
+BUILD_ASSERT(IN100_NTC_R25_OHM > 0U && IN100_DIVIDER_R5_OHM > 0U,
+             "NTC R25 and R5 must be positive");
+BUILD_ASSERT((sizeof(in100_tx_msg_t) % 4U) == 0U,
+             "in100_tx_msg_t size must be 4-byte aligned");
 
 K_MSGQ_DEFINE(in100_tx_msgq, sizeof(in100_tx_msg_t), IN100_TX_MSGQ_DEPTH, 4U); /* BT RX 到主线程的待发消息队列 */
 K_MSGQ_DEFINE(relay_rx_byte_q, sizeof(uint8_t), RELAY_RX_BYTE_Q_DEPTH, 1U);    /* UART0 中断接收字节队列 */
@@ -170,32 +186,55 @@ static uint8_t relay_rssi_to_level(int8_t rssi)
 }
 
 /**
- * @brief 将 IN100 11 位有符号原始 ADC 码左移 1 位转换为中继 12 位无符号 AD 码
+ * @brief 按实测 VCC 等比例换算 IN100 ADC 采样值为中继 12 位温度 AD 码
  *
- * 中继查表按 12 位精度（0~4095）定义，而 IN100 ADC 硬件为 11 位精度；
- * 负零漂钳位为 0，左移 1 位后超出 12 位上限的值钳位至 0x0FFF，避免
- * 有符号左移未定义行为及 12 位溢出。
+ * 采用无浮点 64 位整数运算抵消 IN100 供电电压波动，同时按 NTC R25 与
+ * 下臂分压电阻 R5 将实际分压比统一重映射到中继查表基准（10 kΩ + 10 kΩ，
+ * 满量程基数 4096）。对负零漂、异常供电电压（含负补码及错配 vccUnit）
+ * 及分压饱和情况执行钳位保护。
  *
- * @param[in] adc_raw IN100 原始 16 位有符号 ADC CH1 采样码（11 位精度）
+ * @param[in] adc_raw IN100 原始 16 位有符号 ADC CH1 采样码（25/32 mV/LSB）
+ * @param[in] vcc_mv  IN100 片内实测供电电压（mV，1 mV/LSB）
  *
- * @return 转换后的 12 位无符号温度 AD 码（0 ~ 4095）
+ * @return 换算后的 12 位无符号温度 AD 码（0 ~ 4095）
  */
-static uint16_t relay_adc_11bit_to_12bit(int16_t adc_raw)
+static uint16_t relay_adc_vcc_to_12bit(int16_t adc_raw, uint16_t vcc_mv)
 {
-    uint32_t scaled;
+    uint64_t adc_scaled;
+    uint64_t vcc_scaled;
+    uint64_t num;
+    uint64_t den;
+    uint64_t ad12;
 
-    if (adc_raw <= 0)                                                          /* 负零漂钳位至 0，规避有符号左移未定义行为 */
+    if (adc_raw <= 0)                                                          /* 负零漂钳位至 0 */
     {
         return 0U;
     }
 
-    scaled = (uint32_t)adc_raw << IN100_ADC_12BIT_SHIFT;                       /* 11 位精度左移 1 位对齐中继 12 位精度 */
-    if (scaled > RELAY_ADC_12BIT_MAX)                                          /* 超出 12 位满量程时钳位至 4095 */
+    if (vcc_mv < IN100_VCC_MIN_VALID_MV || vcc_mv > IN100_VCC_MAX_VALID_MV)    /* 拦截除零、负补码回绕及错配 vccUnit */
+    {
+        return 0U;
+    }
+
+    adc_scaled = (uint64_t)(uint32_t)adc_raw * IN100_ADC_LSB_NUM;              /* 与 VCC 同量纲比较（单位：1/32 mV） */
+    vcc_scaled = (uint64_t)vcc_mv * IN100_ADC_LSB_DEN;
+    if (adc_scaled >= vcc_scaled)                                              /* 防止分母下溢并钳位至 4095 */
     {
         return RELAY_ADC_12BIT_MAX;
     }
 
-    return (uint16_t)scaled;
+    num = (uint64_t)RELAY_ADC_12BIT_FULL_SCALE *
+          (uint64_t)IN100_NTC_R25_OHM * adc_scaled;
+    den = (uint64_t)IN100_DIVIDER_R5_OHM * (vcc_scaled - adc_scaled) +
+          (uint64_t)IN100_NTC_R25_OHM * adc_scaled;
+    ad12 = (num + (den / 2ULL)) / den;                                         /* 四舍五入整数除法 */
+
+    if (ad12 > RELAY_ADC_12BIT_MAX)                                            /* 超出 12 位满量程时钳位至 4095 */
+    {
+        return RELAY_ADC_12BIT_MAX;
+    }
+
+    return (uint16_t)ad12;
 }
 
 /**
@@ -205,7 +244,7 @@ static uint16_t relay_adc_11bit_to_12bit(int16_t adc_raw)
  * [湿度AD大端2B] [CRC小端2B]。
  *
  * @param[in]  sub_id      16 位子站号（大端写入帧内）
- * @param[in]  temp_ad     12 位温度 AD 码（由 IN100 11 位码左移 1 位转换）
+ * @param[in]  temp_ad     12 位温度 AD 码（由 ADC 与 VCC 等比例换算得到）
  * @param[in]  rssi        BLE 实测有符号 RSSI（单位：dBm）
  * @param[in]  humidity_ad 16 位湿度 AD 预留码（大端写入帧内，当前为 0x0000）
  * @param[out] frame       输出 15 字节完整串口发送帧缓冲区
@@ -419,8 +458,8 @@ static bool in100_mac_extract_node_id(const bt_addr_le_t *addr,
  * @brief 广播 TLV 字段解析回调（载荷过滤与字段提取）
  *
  * 由 bt_data_parse() 逐段调用：校验厂商自定义数据段（0xFF）是否满足
- * 长度 5 字节且厂商 ID 为 0x0505；命中后提取 1 字节 ADVCNT，并按小端序
- * 提取 2 字节有符号补码 ADC CH1 原始采样值。
+ * 长度 7 字节且厂商 ID 为 0x0505；命中后提取 1 字节 ADVCNT，并按小端序
+ * 提取 2 字节有符号补码 ADC CH1 原始采样值与 2 字节 VCC 供电电压（mV）。
  *
  * @param[in]  data      当前遍历到的广播 AD 字段结构体指针
  * @param[out] user_data 指向 in100_adv_data_t 解析结果结构体的指针
@@ -441,6 +480,7 @@ static bool in100_ad_parse_cb(struct bt_data *data, void *user_data)
             parsed->matched     = true;
             parsed->adv_cnt     = data->data[IN100_ADVCNT_OFFSET];             /* 提取 1 字节广播计数 */
             parsed->adc_ch1_raw = (int16_t)sys_get_le16(&data->data[IN100_ADC_CH1_OFFSET]);
+            parsed->vcc_mv      = sys_get_le16(&data->data[IN100_VCC_OFFSET]); /* 提取 2 字节供电电压（mV） */
         }
         break;
 
@@ -556,6 +596,7 @@ static bool in100_node_record(uint16_t node_id,
     node->last_adv_cnt     = parsed->adv_cnt;                                  /* 更新节点最新遥测状态 */
     node->last_rssi        = rssi;
     node->last_adc_ch1_raw = parsed->adc_ch1_raw;
+    node->last_vcc_mv      = parsed->vcc_mv;
     node->last_seen_ms     = now_ms;
     node->rx_count++;
 
@@ -599,7 +640,7 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
         return;
     }
 
-    bt_data_parse(ad, in100_ad_parse_cb, &parsed);                             /* 第 3 层过滤并解析 ADVCNT 与 ADC CH1 */
+    bt_data_parse(ad, in100_ad_parse_cb, &parsed);                             /* 第 3 层过滤并解析 ADVCNT、ADC CH1 与 VCC */
 
     if (!parsed.matched)
     {
@@ -613,6 +654,7 @@ static void scan_recv_cb(const bt_addr_le_t *addr,
 
     tx_msg.node_id         = node_id;                                          /* 封装待发消息，非阻塞入队给主线程处理 */
     tx_msg.temp_ad_raw     = parsed.adc_ch1_raw;
+    tx_msg.vcc_mv          = parsed.vcc_mv;
     tx_msg.humidity_ad_raw = RELAY_HUMIDITY_AD_RESERVED;
     tx_msg.rssi            = rssi;
 
@@ -682,7 +724,8 @@ int main(void)
             continue;
         }
 
-        temp_ad_12bit = relay_adc_11bit_to_12bit(tx_msg.temp_ad_raw);          /* 11 位原始 ADC 左移 1 位转 12 位 AD 码 */
+        temp_ad_12bit = relay_adc_vcc_to_12bit(tx_msg.temp_ad_raw,
+                                               tx_msg.vcc_mv);                 /* 按实测 VCC 等比例换算为 12 位 AD 码 */
         relay_build_temp_frame(tx_msg.node_id,
                                temp_ad_12bit,
                                tx_msg.rssi,
